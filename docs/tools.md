@@ -1,0 +1,124 @@
+# RepoPeek tool contract
+
+Five read-only tools. Every result, including errors, is one or more `{"type": "text"}` content blocks; errors set
+`isError: true`. No result ever contains a resource, embedded resource or image block.
+
+Common arguments:
+
+- `repo`: `owner/name`, must match `ALLOWED_REPOS` (`owner/name` or `owner/*`, case-insensitive).
+- `ref`: branch, tag or commit; default `HEAD` (the default branch of a bare clone). Resolved once to a commit;
+  output headers show `ref (short sha)`. A ref starting with `-` or containing `:` is refused.
+  Module mode (`source=module`): the default branch is the last synced snapshot; any other branch, tag or GitHub
+  commit sha is looked up through the auth module on each call. The sha in headers is a local snapshot commit (its
+  message names the GitHub commit), and there is no history, so `HEAD~1` or `main^` are not found.
+- `path`: repository-relative, `/`-separated. Leading `./` and trailing `/` are ignored; `""` or `.` is the root.
+  A `..` segment or a leading `/` is refused.
+
+Secret paths: any path segment matching (case-insensitive) `.env`, `.env.*`, `*.pem`, `*.key`, `*secret*`, `id_rsa*`,
+`id_ed25519*`, `*.p12`, `*.pfx`, `credentials.json` or a `REPOPEEK_SECRET_PATTERNS` entry. They never appear in
+list_files or grep output and are refused by read_file / read_files and as a list_files / grep `path`.
+
+Caps: defaults come from env vars. Argument caps (`max_total_chars`, `max_results`) are clamped to the hard max from env.
+
+## list_repos()
+
+No arguments. Output:
+
+```
+Allowed repositories:
+kitepon/BellTeam  default_branch=main  source=local
+kitepon/tools  default_branch=main  source=github
+Patterns (any repository of the owner; pass the full owner/name):
+kitepon/*
+```
+
+`source` is `local`, `github` or `module` (read through an auth module, owners in `REPOPEEK_MODULE_ITEMS`).
+A github-mode repo whose clone failed (or a module-mode repo whose first sync failed) shows `unavailable (<reason>)`
+instead of `default_branch`. With only `owner/*` patterns and nothing cloned yet, the repository list reads
+`(none yet)`. For `owner/*` patterns, repositories appear once they have been cloned or synced: the module item's
+base (`/repos/<owner>`) offers no repository list, so module mode cannot enumerate the owner's repositories. Empty allowlist:
+`No repositories are allowed (ALLOWED_REPOS is empty).` (not an error).
+
+## list_files(repo, path?, ref?, max_depth?)
+
+`git ls-tree -r -t -l -z <sha>[:<path>]`. `max_depth` (>= 1) counts levels below `path`; default unlimited.
+Directories end with `/`; files show their size. Excluded: secret paths and anything under a directory named
+`.git`, `node_modules`, `vendor`, `bower_components`, `dist`, `build`, `target`, `.next`, `.nuxt`, `__pycache__`,
+`.venv`, `venv`, `.tox`, `.gradle`, `Pods`, `coverage`, `.cache` (relative to `path`, so listing such a directory
+explicitly works). Cap `REPOPEEK_LIST_MAX_ENTRIES` (500); when over, the shallowest entries are kept.
+
+```
+kitepon/BellTeam@main (1a2b3c4) path=/ entries=3
+docs/
+docs/architecture.md  (5120 bytes)
+README.md  (900 bytes)
+```
+
+Truncated: `[truncated: showing 500 of 3012 entries, shallowest first; pass path or max_depth to narrow]`.
+
+## read_file(repo, path, ref?, start_line?, end_line?)
+
+`git cat-file blob <sha>:<path>` (same bytes as `git show <sha>:<path>`, without textconv). Lines are 1-based
+(`start_line` default 1, `end_line` default last line). Cap `REPOPEEK_READ_MAX_CHARS` (40000) over the numbered
+output; whole lines only (a single line longer than the cap is cut).
+
+```
+kitepon/BellTeam@main (1a2b3c4) README.md lines 1-2 of 2
+1	# BellTeam
+2	...
+```
+
+Truncated: `[truncated at 40000 chars: showed lines 1-850 of 2000 total lines; next start_line=851]`.
+Empty file: header with `lines 0 of 0` and `(empty file)`.
+Binary (a NUL byte in the first 8000 bytes): `kitepon/BellTeam@main (1a2b3c4) logo.png` + `[binary file, 4096 bytes; content not shown]` (not an error).
+
+## read_files(repo, paths[], ref?, max_total_chars?)
+
+Reads each path like read_file (whole file, no line range). One text block per path. Total cap
+`REPOPEEK_READ_FILES_MAX_CHARS` (80000), argument clamped to `REPOPEEK_READ_FILES_MAX_CHARS_LIMIT`; each file also
+keeps the read_file cap. A file that hits the remaining budget gets the read_file truncation hint; files after the
+budget is spent are named in one last block: `Skipped, total cap of N chars reached; read them with read_file: a, b`. A per-file problem
+(not found, secret, invalid path) is reported in that file's block as `<path>: Error: ...` and does not fail the call;
+`isError` is set only if no file could be read.
+
+## grep(repo, query, path?, glob?, ref?, max_results?, regex?)
+
+`git grep -n -I -z --no-color (-F | -E) -e <query> <sha>[:<path>] [-- <glob>]`. Fixed string by default;
+`regex: true` uses POSIX extended regex. `glob` is a git pathspec wildcard (e.g. `*.ts`; `*` also matches `/`);
+a glob starting with `:` or containing a `..` segment is refused. `path` may be a directory (searched as the tree
+`<sha>:<dir>`) or a single file (only that file is searched; `glob` is ignored). Binary files are skipped. Hits in secret paths are
+dropped. Cap `REPOPEEK_GREP_MAX_RESULTS` (50), argument clamped to `REPOPEEK_GREP_MAX_RESULTS_LIMIT` (500); each line
+trimmed to `REPOPEEK_GREP_LINE_MAX_CHARS` (300) with `...`.
+
+```
+kitepon/BellTeam@main (1a2b3c4) grep "createApp" (fixed) path=src hits=2
+src/server.ts:10: export function createApp() {
+test/app.test.ts:3: import { createApp } from '../src/server.js';
+```
+
+No hits: header plus `No matches.` More hits than the cap:
+`[stopped at max_results=50; narrow with path or glob, or raise max_results (hard max 500)]`.
+
+## Error texts (isError: true)
+
+| Case | Text |
+|---|---|
+| empty allowlist | `Error: no repositories are allowed (ALLOWED_REPOS is empty).` |
+| bad repo syntax | `Error: repo must be "owner/name", got "<repo>".` |
+| not allowed | `Error: repository "<repo>" is not in ALLOWED_REPOS. Call list_repos to see what is available.` |
+| github clone failed | `Error: could not clone <repo> from GitHub (missing, private without GITHUB_TOKEN, or network error).` |
+| module sync failed | `Error: could not sync <repo> through the auth module (<reason>).` (reason: the module's refusal, `GitHub answered <status>: <message>`, `answer to <path> was truncated`, an id mismatch, or `REPOPEEK_AUTH_SOCKET is not set`); the previous synced state keeps serving |
+| local source broken | `Error: the local source for <repo> is not a readable git repository (check REPOPEEK_LOCAL_REPOS).` |
+| ref starts with `-` | `Error: invalid ref "<ref>": refs may not start with "-".` |
+| ref contains `:` | `Error: invalid ref "<ref>": refs may not contain ":".` |
+| ref unknown | `Error: ref "<ref>" not found in <repo>.` |
+| `..` segment | `Error: invalid path "<path>": ".." segments are not allowed.` |
+| absolute path | `Error: invalid path "<path>": absolute paths are not allowed.` |
+| glob magic | `Error: invalid glob "<glob>": pathspec magic (leading ":") is not allowed.` |
+| secret path | `Error: "<path>" matches a secret-file pattern and is blocked.` |
+| missing path | `Error: "<path>" not found at <ref> (<short sha>).` |
+| read_file on a directory | `Error: "<path>" is a directory; use list_files.` |
+| list_files on a file | `Error: "<path>" is a file; use read_file.` |
+| bad line range | `Error: start_line <n> is past the end of the file (<total> lines).` / `Error: end_line must be >= start_line.` |
+| invalid arguments | the MCP SDK's `Input validation error: ...` text |
+| anything else | `Error: git failed (<first stderr line>).` |

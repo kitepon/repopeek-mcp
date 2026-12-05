@@ -1,0 +1,9 @@
+# Caddy site block for RepoPeek (placeholders in <>). Caddy terminates TLS and proxies to the container.
+# If Caddy runs in a container itself, <backend> is an address of the Docker host that the container can reach
+# (publish the port there in docker-compose.override.yml); otherwise 127.0.0.1.
+repopeek.example.com {
+	reverse_proxy <backend>:39230 {
+		# Streamable HTTP: pass responses through without buffering
+		flush_interval -1
+	}
+}

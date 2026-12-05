@@ -1,0 +1,39 @@
+# Copy to docker-compose.override.yml on the server and fill in the <placeholders>. That file is gitignored.
+# Nothing here is a secret except REPOPEEK_STORE_KEY / GITHUB_TOKEN, if you use them: keep those out of git.
+
+services:
+  repopeek-mcp:
+    # Only when your reverse proxy cannot reach the host's 127.0.0.1 (e.g. Caddy in another container):
+    # ports:
+    #   - "<host address>:39230:39230"
+    environment:
+      # Repositories the server may read (owner/name or owner/*). Empty = every repository is refused.
+      - ALLOWED_REPOS=<owner>/<name>,<owner>/*
+      - REPOPEEK_PUBLIC_URL=https://repopeek.example.com
+      # SHA-256 hex of the Bearer token (a verifier, not a key). The HTTP server refuses to start without it.
+      - REPOPEEK_TOKEN_SHA256=<64 hex>
+      # OAuth store key (standalone): base64 of 32 random bytes (openssl rand -base64 32).
+      - REPOPEEK_STORE_KEY=<base64>
+      # Private repositories in github mode: a read-only GitHub token. Unset = public repositories only.
+      # - GITHUB_TOKEN=<token>
+      # Optional Cloudflare Access gate on /authorize (non-secret; both or neither).
+      # - REPOPEEK_ACCESS_TEAM_DOMAIN=https://<team>.cloudflareaccess.com
+      # - REPOPEEK_ACCESS_AUD=<Access application AUD tag>
+      # - REPOPEEK_ACCESS_EMAILS=you@example.com
+      # Optional auth-module mode (replaces REPOPEEK_STORE_KEY and GITHUB_TOKEN): see README "Source modes".
+      # - REPOPEEK_AUTH_SOCKET=/run/auth/repopeek-mcp.sock
+      # - REPOPEEK_WRAP_KEY_NAME=<wrap key name>
+      # - REPOPEEK_MODULE_ITEMS=<owner>=<http item name>
+    # volumes:
+      # Auth-module mode: mount the module's caller FOLDER (not the socket file) so it survives module restarts.
+      # - <caller folder on the host>:/run/auth:ro
+      # Local mode: REPOPEEK_LOCAL_REPOS=<owner>/<name>=/repos/<name>.git
+      # - /srv/git/<name>.git:/repos/<name>.git:ro
+
+# Only if Docker reports "all predefined address pools have been fully subnetted": give the project network a
+# fixed subnet that no other network on the host uses.
+# networks:
+#   default:
+#     ipam:
+#       config:
+#         - subnet: <free /28, e.g. 10.x.y.0/28>

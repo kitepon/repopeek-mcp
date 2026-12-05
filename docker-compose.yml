@@ -1,0 +1,38 @@
+services:
+  repopeek-mcp:
+    build:
+      context: .
+      # Re-pull the floating node:22-alpine base every build so an old Node never stays
+      pull: true
+    image: repopeek-mcp:latest
+    container_name: repopeek-mcp
+    restart: unless-stopped
+    environment:
+      # Secrets and the token digest go in docker-compose.override.yml on the server (see the .example file).
+      # Repositories the server may read. Empty = every repository is refused.
+      - ALLOWED_REPOS=${ALLOWED_REPOS:-}
+      # owner/name=/path entries served from an existing repository mounted into the container (never fetched)
+      - REPOPEEK_LOCAL_REPOS=${REPOPEEK_LOCAL_REPOS:-}
+      - REPOPEEK_FETCH_INTERVAL_SEC=${REPOPEEK_FETCH_INTERVAL_SEC:-300}
+      # Public origin advertised in OAuth metadata (web connectors)
+      - REPOPEEK_PUBLIC_URL=${REPOPEEK_PUBLIC_URL:-http://localhost:39230}
+      # Cloudflare Access gate on /authorize (non-secret). Both set = /authorize needs a valid Access JWT (fail closed); both empty = token form.
+      - REPOPEEK_ACCESS_TEAM_DOMAIN=${REPOPEEK_ACCESS_TEAM_DOMAIN:-}
+      - REPOPEEK_ACCESS_AUD=${REPOPEEK_ACCESS_AUD:-}
+      - REPOPEEK_ACCESS_EMAILS=${REPOPEEK_ACCESS_EMAILS:-}
+      - PORT=39230
+    # Default: bind only to localhost
+    ports:
+      - "127.0.0.1:39230:39230"
+    volumes:
+      # OAuth store, wrapped store key and github-mode bare clones
+      - repopeek-mcp-data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:39230/health', (r) => r.statusCode === 200 ? process.exit(0) : process.exit(1))"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  repopeek-mcp-data:

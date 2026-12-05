@@ -1,0 +1,16 @@
+# never commit
+secrets/
+.env
+.env.local
+
+# dependencies and build output
+node_modules/
+dist/
+
+# runtime data (OAuth store, store key, clones)
+data/
+
+.vscode/
+
+# server-specific compose override
+docker-compose.override.yml
