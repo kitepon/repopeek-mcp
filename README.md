@@ -4,6 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](package.json)
 [![Release](https://img.shields.io/github/v/release/kitepon/repopeek-mcp)](https://github.com/kitepon/repopeek-mcp/releases)
+[![Glama](https://glama.ai/mcp/servers/kitepon/repopeek-mcp/badge)](https://glama.ai/mcp/servers/kitepon/repopeek-mcp)
 
 **Least-privilege read-only GitHub MCP server (5 tools) over bare `git` — plain-text output, deny-by-default.**
 
@@ -190,6 +191,10 @@ npm test
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+## Directory listings
+
+- [Glama MCP Directory](https://glama.ai/mcp/servers/kitepon/repopeek-mcp)
 
 ## License
 

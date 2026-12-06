@@ -13,6 +13,7 @@ RUN npm run build
 
 # --- Runtime image ---
 FROM node:22-alpine AS runtime
+LABEL io.modelcontextprotocol.server.name="io.github.kitepon/repopeek-mcp"
 WORKDIR /app
 
 # Never ship a stale base: Upgrade the CA bundle and fail the build on an old Node.
