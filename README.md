@@ -1,3 +1,9 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/kitepon/repopeek-mcp/main/.github/og.png" width="100%" alt="RepoPeek — a snowy owl peering through a brass spyglass from a moonlit stone balcony into padlocked glass library vaults">
+  <br>
+  <sub><em>This image represents clear, read-only observation from outside the vault — seeing every line without ever opening a write lock.</em></sub>
+</p>
+
 # RepoPeek (`repopeek-mcp`)
 
 [![CI](https://github.com/kitepon/repopeek-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/kitepon/repopeek-mcp/actions/workflows/ci.yml)
@@ -6,7 +12,13 @@
 [![Release](https://img.shields.io/github/v/release/kitepon/repopeek-mcp)](https://github.com/kitepon/repopeek-mcp/releases)
 [![Glama](https://glama.ai/mcp/servers/kitepon/repopeek-mcp/badge)](https://glama.ai/mcp/servers/kitepon/repopeek-mcp)
 
+**English** · [日本語](README.ja.md)
+
+[RepoPatch (Write Sibling)](https://github.com/kitepon/repopatch-mcp) · [Tools](docs/tools.md) · [Architecture](docs/architecture.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/kitepon/repopeek-mcp/releases) · [MIT License](LICENSE)
+
 **Least-privilege read-only GitHub MCP server (5 tools) over bare `git` — plain-text output, deny-by-default.**
+
+Built and maintained by [Quo](https://x.com/QLyun35332) at [kitepon.dev](https://kitepon.dev/en).
 
 > **Part of the [kitepon](https://kitepon.dev) GitHub MCP pair:**
 > **RepoPeek** (read-only, 5 tools — this repo) + **[RepoPatch](https://github.com/kitepon/repopatch-mcp)** (write-scoped diff commits & draft PRs, 5 tools).
