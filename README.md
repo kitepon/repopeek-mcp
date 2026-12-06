@@ -1,25 +1,87 @@
-# repopeek-mcp
+# RepoPeek (`repopeek-mcp`)
 
-A read-only [MCP](https://modelcontextprotocol.io) server that lets an AI client browse and search GitHub
-repositories through `git`. Every tool result, errors included, is plain `type: "text"` content, so it works with
-clients such as Gemini's custom MCP connector, which drop file bodies sent as MCP `resource` blocks.
+[![CI](https://github.com/kitepon/repopeek-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/kitepon/repopeek-mcp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](package.json)
+[![Release](https://img.shields.io/github/v/release/kitepon/repopeek-mcp)](https://github.com/kitepon/repopeek-mcp/releases)
 
-- **Five tools, no writes**: `list_repos`, `list_files`, `read_file`, `read_files`, `grep`.
-- **Read-only through git**: every read is `git ls-tree` / `cat-file` / `grep` against a bare clone or an existing
-  repository, never a working tree, always with argument arrays (no shell).
-- **Deny by default**: an empty `ALLOWED_REPOS` refuses every repository; secret-looking files are hidden.
-- **Remote MCP**: Streamable HTTP at `/mcp` (stateless), `GET /health`, Bearer auth plus OAuth 2.1 for web
-  connectors.
+**Least-privilege read-only GitHub MCP server (5 tools) over bare `git` — plain-text output, deny-by-default.**
 
-Docs: [tool contract](docs/tools.md), [architecture and data flow](docs/architecture.md),
-[deploy example](deploy/README.md).
+> **Part of the [kitepon](https://kitepon.dev) GitHub MCP pair:**
+> **RepoPeek** (read-only, 5 tools — this repo) + **[RepoPatch](https://github.com/kitepon/repopatch-mcp)** (write-scoped diff commits & draft PRs, 5 tools).
+> Split read and write into two small, auditable servers so AI agents get read access everywhere and write access only when editing.
+
+---
+
+## Why RepoPeek?
+
+1. **Blast-radius isolation:** Most AI sessions only need to read code. RepoPeek has **zero write tools**, reads only from bare `git` objects (never a working tree, never a shell), and denies every repository unless explicitly listed in `ALLOWED_REPOS`.
+2. **Plain-text connector reliability:** Every tool result — errors included — is plain `type: "text"` content. Web connectors such as Gemini's custom MCP connector (which drop file bodies returned as MCP `resource` blocks) receive complete file contents reliably.
+
+### Official GitHub MCP vs. RepoPeek + RepoPatch
+
+| Capability | Official GitHub MCP | RepoPeek + RepoPatch |
+|---|---|---|
+| Tool surface | ~50+ tools in one server | **5 read** (RepoPeek) + **5 write** (RepoPatch) |
+| Read / write token split | Shared token | **Strictly separated** (read-only PAT vs. write-scoped PAT) |
+| Large-file edits | Full-file `push_files` / `create_or_update_file` (truncates on LLM output limits) | **Server-side diff patching** (`old_text -> new_text`, atomic 1-commit push) |
+| Default-branch & force-push safety | Relies on prompt discipline / repo rules | **Hard-refused in server** (`main`/`master`/`default_branch`, `force: false`, secret-path blocks) |
+| Plain-text web connectors (Gemini, etc.) | Mixed `resource` / JSON blocks | **100% plain `type: "text"`** results |
+
+### How the pair fits together
+
+```mermaid
+flowchart LR
+  Client["AI Client (Gemini, Claude, Cursor, Codex)"]
+  Peek["RepoPeek (5 read tools)<br/>bare git · plain text"]
+  Patch["RepoPatch (5 write tools)<br/>branch · atomic diff · draft PR"]
+  GH["GitHub (repos / Git Data API)"]
+
+  Client -- "list / read / grep" --> Peek
+  Peek -- "read-only PAT or public clone" --> GH
+  Client -- "create_branch / patch_files / PR" --> Patch
+  Patch -- "write-scoped PAT (non-default only)" --> GH
+```
+
+---
+
+## Tools (5 read-only)
+
+| Tool | Purpose |
+|---|---|
+| `list_repos` | List repositories allowed by `ALLOWED_REPOS` with their default branch |
+| `list_files` | Recursively list files and directories (secret files and vendor dirs omitted) |
+| `read_file` | Read a file with line numbers and `start_line` / `end_line` pagination |
+| `read_files` | Read multiple files in one call with a total character cap |
+| `grep` | Search file contents (`git grep`, fixed string or extended regex, optional glob) |
+
+### Example tool call (`grep` -> `read_file`)
+
+```json
+{
+  "name": "grep",
+  "arguments": {
+    "repo": "octocat/Hello-World",
+    "query": "Hello",
+    "glob": "*.md"
+  }
+}
+```
+
+```text
+README:1: Hello World!
+```
+
+Full specs: [tool contract](docs/tools.md) · [architecture & data flow](docs/architecture.md) · [deploy guide](deploy/README.md).
+
+---
 
 ## Quick start (Docker Compose)
 
 ```sh
 git clone https://github.com/kitepon/repopeek-mcp.git && cd repopeek-mcp
 
-TOKEN=$(openssl rand -base64 32)          # the Bearer token; keep it in your password manager
+TOKEN=$(openssl rand -base64 32)          # Bearer token; save in your password manager
 cat > docker-compose.override.yml <<EOF
 services:
   repopeek-mcp:
@@ -33,11 +95,9 @@ docker compose up -d --build
 curl -s http://127.0.0.1:39230/health      # {"status":"ok","service":"repopeek-mcp"}
 ```
 
-The server listens on `127.0.0.1:39230` and refuses to start without `REPOPEEK_TOKEN_SHA256`. Only the token's
-SHA-256 goes into the config; clients send `Authorization: Bearer $TOKEN`. `docker-compose.override.yml` is
-gitignored; [docker-compose.override.yml.example](docker-compose.override.yml.example) lists every option.
+The server listens on `127.0.0.1:39230` and refuses to start without `REPOPEEK_TOKEN_SHA256`. Only the token's SHA-256 goes into config; clients send `Authorization: Bearer $TOKEN`. See [docker-compose.override.yml.example](docker-compose.override.yml.example) for all options.
 
-Without Docker (Node.js 20+ and `git` on PATH):
+### Without Docker (Node.js 20+ and `git`)
 
 ```sh
 npm ci && npm run build
@@ -46,95 +106,91 @@ export REPOPEEK_STORE_KEY=$(openssl rand -base64 32) ALLOWED_REPOS=octocat/Hello
 npm start   # http://0.0.0.0:39230/mcp
 ```
 
-To reach it from a hosted client (Gemini and other web connectors), put it behind HTTPS on a public host name and
-set `REPOPEEK_PUBLIC_URL`; [deploy/](deploy/README.md) has a Compose + Caddy example and an ssh deploy script.
+---
+
+## Connect an MCP client
+
+### Static Bearer header (Cursor, Claude Code, Codex, generic Streamable HTTP clients)
+
+```json
+{
+  "mcpServers": {
+    "repopeek": {
+      "url": "https://repopeek.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_MCP_TOKEN"
+      }
+    }
+  }
+}
+```
+
+### Web connectors with OAuth 2.1 (Gemini, etc.)
+
+1. Deploy RepoPeek behind HTTPS and set `REPOPEEK_PUBLIC_URL=https://<your-host>`.
+2. Add a custom MCP connector with URL `https://<your-host>/mcp`.
+3. The client registers via DCR + PKCE S256 and opens `/authorize` (protected by Cloudflare Access when configured, or by the Bearer token form).
+4. Test with: `"call list_repos"`, then `list_files`, `read_file`, and `grep`.
+
+---
 
 ## Configuration
 
-Environment variables (all read at start):
-
 | Variable | Default | Meaning |
 |---|---|---|
-| `REPOPEEK_TOKEN_SHA256` | required | SHA-256 hex of the shared Bearer token. The server exits without it |
-| `ALLOWED_REPOS` | empty (refuse all) | comma-separated `owner/name` or `owner/*` (case-insensitive) |
-| `REPOPEEK_PUBLIC_URL` | `http://localhost:<PORT>` | public origin advertised in OAuth metadata |
+| `REPOPEEK_TOKEN_SHA256` | required | SHA-256 hex of the shared Bearer token (exits without it) |
+| `ALLOWED_REPOS` | empty (refuse all) | Comma-separated `owner/name` or `owner/*` (case-insensitive) |
+| `REPOPEEK_PUBLIC_URL` | `http://localhost:<PORT>` | Public origin advertised in OAuth metadata |
 | `PORT` | `39230` | HTTP port |
 | `REPOPEEK_DATA_DIR` | `./data` (`/data` in Docker) | OAuth store, wrapped store key, clones and mirrors |
-| `REPOPEEK_STORE_KEY` | unset | base64 of 32 bytes; encrypts the OAuth store when no auth module is used |
-| `GITHUB_TOKEN` | unset | github mode credential for private repositories; unset = public only |
-| `REPOPEEK_LOCAL_REPOS` | empty | comma-separated `owner/name=/path`: serve an existing bare repo or checkout (never fetched) |
-| `REPOPEEK_FETCH_INTERVAL_SEC` | `300` | github fetch and module re-sync period; `0` disables it |
-| `REPOPEEK_SECRET_PATTERNS` | empty | extra comma-separated secret-file patterns (`*`, `?` wildcards) |
-| `REPOPEEK_ACCESS_TEAM_DOMAIN` | unset | Cloudflare Access team domain (`https://<team>.cloudflareaccess.com`); set with `REPOPEEK_ACCESS_AUD` |
-| `REPOPEEK_ACCESS_AUD` | unset | Access application AUD tag |
-| `REPOPEEK_ACCESS_EMAILS` | empty | optional comma-separated e-mail allow-list on top of the Access policy |
-| `REPOPEEK_AUTH_SOCKET` | unset | auth-module caller socket (module mode and module-wrapped store key) |
-| `REPOPEEK_WRAP_KEY_NAME` | unset | auth-module wrap key name, needed for the first wrap |
-| `REPOPEEK_MODULE_ITEMS` | empty | comma-separated `owner=item`: that owner's repositories are read through the module item `http <item>` |
+| `REPOPEEK_STORE_KEY` | unset | Base64 of 32 bytes; encrypts the OAuth store when no auth module is used |
+| `GITHUB_TOKEN` | unset | Read-only fine-grained PAT (*Contents: read*) for private repos; unset = public only |
+| `REPOPEEK_LOCAL_REPOS` | empty | Comma-separated `owner/name=/path` (local bare repo or checkout, never fetched) |
+| `REPOPEEK_FETCH_INTERVAL_SEC` | `300` | Fetch / mirror sync interval (`0` disables) |
+| `REPOPEEK_SECRET_PATTERNS` | empty | Extra comma-separated secret-file globs (`*`, `?`) |
+| `REPOPEEK_ACCESS_TEAM_DOMAIN` | unset | Cloudflare Access team domain (set together with `REPOPEEK_ACCESS_AUD`) |
+| `REPOPEEK_ACCESS_AUD` | unset | Cloudflare Access application AUD |
+| `REPOPEEK_ACCESS_EMAILS` | empty | Optional comma-separated e-mail allow-list |
+| `REPOPEEK_AUTH_SOCKET` | unset | Auth-module caller socket (module mode + wrapped store key) |
+| `REPOPEEK_WRAP_KEY_NAME` | unset | Auth-module wrap key name |
+| `REPOPEEK_MODULE_ITEMS` | empty | Comma-separated `owner=item` for auth-module mode |
 | `REPOPEEK_LIST_MAX_ENTRIES` | `500` | `list_files` entry cap |
 | `REPOPEEK_READ_MAX_CHARS` | `40000` | `read_file` output cap |
 | `REPOPEEK_READ_FILES_MAX_CHARS` | `80000` | `read_files` default total cap |
-| `REPOPEEK_READ_FILES_MAX_CHARS_LIMIT` | `400000` | hard max for `max_total_chars` |
+| `REPOPEEK_READ_FILES_MAX_CHARS_LIMIT` | `400000` | Hard max for `max_total_chars` |
 | `REPOPEEK_GREP_MAX_RESULTS` | `50` | `grep` default hit cap |
-| `REPOPEEK_GREP_MAX_RESULTS_LIMIT` | `500` | hard max for `max_results` |
+| `REPOPEEK_GREP_MAX_RESULTS_LIMIT` | `500` | Hard max for `max_results` |
 | `REPOPEEK_GREP_LINE_MAX_CHARS` | `300` | `grep` line trim |
 
 ## Source modes
 
-Each allowed repository is served from one source:
-
-- **Public clone (github mode, default)**: `git clone --bare` over HTTPS into `REPOPEEK_DATA_DIR/repos` on first
-  use, refreshed by `git fetch` every `REPOPEEK_FETCH_INTERVAL_SEC`. No credentials needed.
-- **Private repositories, standalone**: set `GITHUB_TOKEN` to a read-only token (a fine-grained PAT with
-  *Contents: read* on the repositories you allow). It is passed to `git` through environment config for clone and
-  fetch only, never in argv, the stored remote URL or tool output.
-- **Local repositories**: `REPOPEEK_LOCAL_REPOS=owner/name=/path` serves a bare repository or checkout you mount or
-  keep on disk. It is never fetched; history, branches and tags are whatever that repository has.
-- **Auth module (optional)**: for setups where no credential may enter RepoPeek at all. A separate process holds the
-  GitHub token and exposes a unix socket (`REPOPEEK_AUTH_SOCKET`) that takes one JSON request per connection: `wrap`
-  / `unwrap` (used to protect the OAuth store key) and `http` (a GET to `https://api.github.com/repos/<owner>/...`,
-  to which the module adds the credential). For owners listed in `REPOPEEK_MODULE_ITEMS`, RepoPeek rebuilds a local
-  bare mirror from the GitHub git-data API and verifies every object id. The protocol is the one of the
-  [BellTeam](https://github.com/kitepon/BellTeam) auth-mediation module; see
-  [docs/architecture.md](docs/architecture.md#module-sync-module-mode) for the exact requests. Limits: only the latest
-  commit of each ref is mirrored (no history, so `HEAD~1` is not found), and a file larger than the module's answer
-  limit cannot be mirrored (the sync fails with the reason).
+- **Public clone (`github` mode, default):** `git clone --bare` over HTTPS into `REPOPEEK_DATA_DIR/repos` on first use, refreshed every `REPOPEEK_FETCH_INTERVAL_SEC`.
+- **Private repositories (standalone):** set `GITHUB_TOKEN` to a read-only fine-grained PAT (*Contents: read*). Passed via `GIT_CONFIG_*` env only — never in argv, remote URL, or tool output.
+- **Local repositories:** `REPOPEEK_LOCAL_REPOS=owner/name=/path` serves a local repo without fetching.
+- **Auth module (optional):** zero-PAT container mode over a Unix socket (`REPOPEEK_AUTH_SOCKET`); see [docs/architecture.md](docs/architecture.md#module-sync-module-mode).
 
 ## Security model
 
-- **Read-only**: there are no write tools. The only disk writes are clones/fetches and module mirrors inside
-  `REPOPEEK_DATA_DIR/repos`, and the encrypted OAuth store.
-- **Allowlist**: `ALLOWED_REPOS` empty or unset refuses everything.
-- **Secret-file hiding**: any path segment matching `.env`, `.env.*`, `*.pem`, `*.key`, `*secret*`, `id_rsa*`,
-  `id_ed25519*`, `*.p12`, `*.pfx`, `credentials.json` or a `REPOPEEK_SECRET_PATTERNS` entry is absent from
-  `list_files` and `grep`, and refused by `read_file` / `read_files`. This is a safety net, not a substitute for
-  keeping secrets out of the repositories you allow.
-- **Input checks**: refs starting with `-` or containing `:` are refused (a `ref:path` tree-ish could otherwise
-  bypass the secret filter); `..` segments, absolute paths and pathspec magic in globs are refused.
-- **Authentication**: `/mcp` needs `Authorization: Bearer`; the server stores only the token's SHA-256. Web
-  connectors use OAuth 2.1 with dynamic client registration (DCR) and PKCE S256; issued tokens live in an AES-256-GCM
-  encrypted store. The `/authorize` login page asks for the Bearer token, or, when `REPOPEEK_ACCESS_TEAM_DOMAIN` and
-  `REPOPEEK_ACCESS_AUD` are set, requires a valid Cloudflare Access JWT instead (fail closed). Put only `/authorize`
-  behind Access; `/mcp`, `/token`, `/register` and `/.well-known` must stay reachable for the client.
+- **Read-only:** zero write tools.
+- **Allowlist:** empty `ALLOWED_REPOS` refuses all repositories.
+- **Secret-file hiding:** `.env`, `.env.*`, `*.pem`, `*.key`, `*secret*`, `id_rsa*`, `id_ed25519*`, `*.p12`, `*.pfx`, `credentials.json`, plus `REPOPEEK_SECRET_PATTERNS` are omitted from `list_files`/`grep` and refused by `read_file`/`read_files`.
+- **Input validation:** refs starting with `-` or containing `:`, `..` segments, absolute paths, and pathspec magic are refused.
+- **Authentication:** `/mcp` requires `Authorization: Bearer` (only SHA-256 stored); OAuth 2.1 tokens are stored in AES-256-GCM; `/authorize` supports Cloudflare Access JWT (fail closed).
 
-## Use with Gemini
-
-1. Deploy RepoPeek on an HTTPS host and set `REPOPEEK_PUBLIC_URL=https://<your-host>`.
-2. In Gemini, add a custom MCP connector with the URL `https://<your-host>/mcp`.
-3. Gemini registers itself (DCR) and opens the authorize page. Log in: with Cloudflare Access in front of
-   `/authorize`, pass the Access login (e.g. one-time PIN to your e-mail); otherwise enter the Bearer token.
-4. Try it: "call list_repos", then `list_files`, `read_file` and `grep` on one of the listed repositories.
-
-Other MCP clients that send a static header can skip OAuth and use `Authorization: Bearer <token>` directly.
+See [SECURITY.md](SECURITY.md) to report vulnerabilities.
 
 ## Development
 
 ```sh
 npm ci
+npm run lint
 npm run typecheck
+npm run build
 npm test
 ```
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) — built by [kitepon.dev](https://kitepon.dev).
