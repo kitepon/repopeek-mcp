@@ -91,9 +91,9 @@ fails the sync with the truncated reason.
 
 | Step | Where | Action |
 |---|---|---|
-| 1 | `/register`, `/authorize`, `/token`, `/revoke` | MCP SDK auth router + `McpTokenOAuthProvider` (DCR, PKCE S256, scope `mcp`) |
-| 2 | `/authorize` | Cloudflare Access JWT (`Cf-Access-Jwt-Assertion`) when `REPOPEEK_ACCESS_TEAM_DOMAIN` + `REPOPEEK_ACCESS_AUD` are set (fail closed); otherwise a login form that takes the shared Bearer secret (checked against `REPOPEEK_TOKEN_SHA256`) |
-| 3 | `persist` / `loadFromDisk` | clients, access/refresh tokens and trusted client ids written to `<data>/oauth.enc` as AES-256-GCM (`RPM1` + iv + tag + ciphertext), atomic 0600 write |
+| 1 | `/register`, `/authorize`, `/token`, `/revoke` | MCP SDK auth router + `McpTokenOAuthProvider` (DCR, PKCE S256, scope `mcp`). Only exact `redirect_uri` values listed in `REPOPEEK_OAUTH_ALLOWED_REDIRECT_URIS` are accepted on `/register`, client adoption, and `/authorize` (empty = fail closed, HTTP 403, no code minted) |
+| 2 | `/authorize` | Cloudflare Access JWT (`Cf-Access-Jwt-Assertion`) when `REPOPEEK_ACCESS_TEAM_DOMAIN` + `REPOPEEK_ACCESS_AUD` are set (fail closed); otherwise a login form that checks the shared Bearer secret against `REPOPEEK_TOKEN_SHA256` on every authorization request (no permanent `client_id` bypass) |
+| 3 | `persist` / `loadFromDisk` | clients, access and refresh tokens written to `<data>/oauth.enc` as AES-256-GCM (`RPM1` + iv + tag + ciphertext), atomic 0600 write. A failed first load clears the cached promise so the next request retries cleanly after auth-module recovery |
 | 4 | data key | `REPOPEEK_AUTH_SOCKET` set: random data key wrapped/unwrapped by the auth module socket (aad `repopeek-mcp:store-key`, blob in `<data>/store-key.json`, first wrap needs `REPOPEEK_WRAP_KEY_NAME`). Otherwise `REPOPEEK_STORE_KEY` (base64, 32 bytes). Neither: OAuth calls fail with a message naming both; Bearer still works |
 
 ### Public HTTP surface
@@ -131,7 +131,7 @@ loopback and at the public URL).
 | secret exposure | GitHub token only via env for clone/fetch, never in argv, URL or tool output; OAuth store encrypted |
 | secret exposure | module mode: RepoPeek never holds the PAT; the auth module adds it to each GET and scrubs it from answers |
 | wrong-target access | module mode: repo name and on-demand ref checked before they become a module path (no `..`, no `.` segment); the module enforces the item's base prefix and GET |
-| unauthenticated access | server refuses to start without `REPOPEEK_TOKEN_SHA256`; `/mcp` without a valid Bearer is 401 |
+| unauthenticated access | server refuses to start unless trimmed `REPOPEEK_TOKEN_SHA256` is 64 hex chars; `/mcp` without a valid Bearer is 401; `/authorize` & `/register` require `redirect_uri` in `REPOPEEK_OAUTH_ALLOWED_REDIRECT_URIS` (empty = fail closed) and token-form mode requires the token on every authorization |
 
 ## Configuration (environment)
 
@@ -154,6 +154,7 @@ loopback and at the public URL).
 | `REPOPEEK_TOKEN_SHA256` | required | SHA-256 hex of the shared Bearer token |
 | `REPOPEEK_PUBLIC_URL` | `http://localhost:<PORT>` | public origin advertised in OAuth metadata |
 | `REPOPEEK_ACCESS_TEAM_DOMAIN`, `REPOPEEK_ACCESS_AUD`, `REPOPEEK_ACCESS_EMAILS` | unset | Cloudflare Access gate on `/authorize` (first two together; emails optional allow-list) |
+| `REPOPEEK_OAUTH_ALLOWED_REDIRECT_URIS` | empty (refuse all OAuth `/authorize` & `/register`) | comma-separated exact OAuth `redirect_uri` allowlist bound by the operator |
 | `REPOPEEK_AUTH_SOCKET` | unset | auth-module caller socket; when set the OAuth store key is module-wrapped; module mode sends its http op here |
 | `REPOPEEK_WRAP_KEY_NAME` | unset | auth-module wrap key name, needed for the first wrap |
 | `REPOPEEK_STORE_KEY` | unset | base64 32-byte OAuth store key when no auth socket is used |

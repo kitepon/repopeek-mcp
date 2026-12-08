@@ -21,6 +21,7 @@ import type {
   OAuthTokens,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
 import {
+  InvalidClientMetadataError,
   InvalidGrantError,
   InvalidScopeError,
   InvalidTargetError,
@@ -37,7 +38,17 @@ export type OAuthMountOptions = {
   cipher: StoreCipher;
   /** When set, a valid Cloudflare Access assertion on /authorize replaces typing the MCP token. */
   accessVerifier?: AccessVerifier;
+  /** Exact OAuth redirect URIs bound by the operator. Empty = refuse all /register and /authorize requests. */
+  allowedRedirectUris?: string[];
 };
+
+export function parseAllowedRedirectUris(raw: string | undefined): string[] {
+  return (raw ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((uri) => new URL(uri).href);
+}
 
 const OAUTH_STORE_VERSION = 1 as const;
 
@@ -153,7 +164,8 @@ class MemoryClientsStore implements OAuthRegisteredClientsStore {
 
   constructor(
     private readonly ready: () => Promise<void>,
-    private readonly persist: () => Promise<void>
+    private readonly persist: () => Promise<void>,
+    private readonly isAllowedRedirectUri: (uri: string) => boolean
   ) {}
 
   async getClient(clientId: string): Promise<OAuthClientInformationFull | undefined> {
@@ -166,6 +178,9 @@ class MemoryClientsStore implements OAuthRegisteredClientsStore {
   ): Promise<OAuthClientInformationFull> {
     await this.ready();
     const full = client as OAuthClientInformationFull;
+    if (!Array.isArray(full.redirect_uris) || full.redirect_uris.length === 0 || !full.redirect_uris.every((u) => this.isAllowedRedirectUri(u))) {
+      throw new InvalidClientMetadataError('redirect_uri is not allowed by server configuration');
+    }
     this.clients.set(full.client_id, full);
     await this.persist();
     return full;
@@ -177,7 +192,7 @@ export class McpTokenOAuthProvider implements OAuthServerProvider {
   private readonly codes = new Map<string, CodeRecord>();
   private readonly access = new Map<string, AccessRecord>();
   private readonly refresh = new Map<string, RefreshRecord>();
-  private readonly trusted = new Set<string>();
+  private readonly allowedRedirectUris: Set<string>;
   private loaded: Promise<void> | undefined;
   private queue: Promise<unknown> = Promise.resolve();
 
@@ -186,16 +201,35 @@ export class McpTokenOAuthProvider implements OAuthServerProvider {
     private readonly resource: string,
     private readonly storePath: string,
     private readonly cipher: StoreCipher,
-    private readonly accessVerifier?: AccessVerifier
+    private readonly accessVerifier?: AccessVerifier,
+    allowedRedirectUris: string[] = []
   ) {
+    this.allowedRedirectUris = new Set(allowedRedirectUris.map((u) => new URL(u).href));
     this.clientsStore = new MemoryClientsStore(
       () => this.ensureLoaded(),
-      () => this.persist()
+      () => this.persist(),
+      (uri) => this.isAllowedRedirectUri(uri)
     );
+  }
+
+  isAllowedRedirectUri(uri: string | undefined): boolean {
+    if (!uri || this.allowedRedirectUris.size === 0) return false;
+    try {
+      return this.allowedRedirectUris.has(new URL(uri).href);
+    } catch {
+      return false;
+    }
   }
 
   async authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
     await this.ensureLoaded();
+    if (!this.isAllowedRedirectUri(params.redirectUri)) {
+      res.status(403).json({
+        error: 'unauthorized_client',
+        error_description: 'redirect_uri is not allowed by server configuration',
+      });
+      return;
+    }
     const req = res.req as Request;
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const passwordOk = Boolean(password) && tokenEquals(sha256Hex(password), this.mcpTokenSha256);
@@ -208,24 +242,14 @@ export class McpTokenOAuthProvider implements OAuthServerProvider {
         return;
       }
     } else if (!passwordOk) {
-      if (password) {
-        res.status(200).type('html').send(loginPage(req, 'Wrong token'));
-        return;
-      }
-      if (!this.trusted.has(client.client_id)) {
-        res.status(200).type('html').send(loginPage(req, ''));
-        return;
-      }
+      res.status(200).type('html').send(loginPage(req, password ? 'Wrong token' : ''));
+      return;
     }
     if (params.scopes?.length && (params.scopes.length !== 1 || params.scopes[0] !== 'mcp')) {
       throw new InvalidScopeError('Only the mcp scope is supported');
     }
     if (params.resource && params.resource.href !== this.resource) {
       throw new InvalidTargetError('Only this MCP resource is supported');
-    }
-    if (passwordOk) {
-      this.trusted.add(client.client_id);
-      await this.persist();
     }
     const code = newSecret();
     this.codes.set(code, {
@@ -327,26 +351,22 @@ export class McpTokenOAuthProvider implements OAuthServerProvider {
    * Do not fetch URL client_ids (SSRF).
    */
   async adoptClient(clientId: string, redirectUri?: string): Promise<void> {
-    if (!clientId || !redirectUri) return;
-    try {
-      new URL(redirectUri);
-    } catch {
-      return;
-    }
+    if (!clientId || !this.isAllowedRedirectUri(redirectUri)) return;
+    const allowedUri = redirectUri!;
     await this.ensureLoaded();
     const existing = this.clientsStore.clients.get(clientId);
     if (existing) {
-      if (existing.redirect_uris.includes(redirectUri)) return;
-      const host = redirectHost(redirectUri);
+      if (existing.redirect_uris.includes(allowedUri)) return;
+      const host = redirectHost(allowedUri);
       if (host && existing.redirect_uris.some((uri) => redirectHost(uri) === host)) {
-        existing.redirect_uris = [...existing.redirect_uris, redirectUri];
+        existing.redirect_uris = [...existing.redirect_uris, allowedUri];
         await this.persist();
       }
       return;
     }
     this.clientsStore.clients.set(clientId, {
       client_id: clientId,
-      redirect_uris: [redirectUri],
+      redirect_uris: [allowedUri],
       token_endpoint_auth_method: 'none',
     } as OAuthClientInformationFull);
     await this.persist();
@@ -368,7 +388,10 @@ export class McpTokenOAuthProvider implements OAuthServerProvider {
 
   private ensureLoaded(): Promise<void> {
     if (!this.loaded) {
-      this.loaded = this.loadFromDisk();
+      this.loaded = this.loadFromDisk().catch((err) => {
+        this.loaded = undefined; // a failed load must not stick: next request retries after recovery
+        throw err;
+      });
     }
     return this.loaded;
   }
@@ -394,7 +417,7 @@ export class McpTokenOAuthProvider implements OAuthServerProvider {
         clients,
         access,
         refresh,
-        trustedClientIds: [...this.trusted],
+        trustedClientIds: [],
       };
       await writeEncryptedJson(this.storePath, this.cipher, payload);
     });
@@ -437,14 +460,6 @@ export class McpTokenOAuthProvider implements OAuthServerProvider {
         }
       }
     }
-    if (Array.isArray(rec.trustedClientIds)) {
-      for (const id of rec.trustedClientIds) {
-        if (typeof id === 'string' && id) this.trusted.add(id);
-      }
-    } else {
-      for (const value of this.access.values()) this.trusted.add(value.clientId);
-      for (const value of this.refresh.values()) this.trusted.add(value.clientId);
-    }
   }
 }
 
@@ -469,7 +484,8 @@ export function mountOAuth(app: Express, options: OAuthMountOptions): McpTokenOA
     resourceServerUrl.href,
     options.storePath,
     options.cipher,
-    options.accessVerifier
+    options.accessVerifier,
+    options.allowedRedirectUris
   );
   const rateLimit = options.disableRateLimit ? false : undefined;
 

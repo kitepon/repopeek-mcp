@@ -140,7 +140,7 @@ npm start   # http://0.0.0.0:39230/mcp
 
 ### OAuth 2.1 対応 Web コネクタ（Gemini 等）
 
-1. HTTPS の背後に配備し、`REPOPEEK_PUBLIC_URL=https://<your-host>` を設定します。
+1. HTTPS の背後に配備し、`REPOPEEK_PUBLIC_URL=https://<your-host>` と、許可するクライアントの `REPOPEEK_OAUTH_ALLOWED_REDIRECT_URIS`（カンマ区切り、完全一致）を設定します。
 2. カスタム MCP コネクタに `https://<your-host>/mcp` を登録します。
 3. クライアントが DCR + PKCE S256 で自動登録し、`/authorize` を開きます（Cloudflare Access 設定時は Access 認証、未設定時は Bearer 入力画面）。
 4. `"list_repos を呼んで"` から `list_files` / `read_file` / `grep` を試せます。

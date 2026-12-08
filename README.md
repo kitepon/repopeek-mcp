@@ -164,6 +164,7 @@ npm start   # http://0.0.0.0:39230/mcp
 | `REPOPEEK_ACCESS_TEAM_DOMAIN` | unset | Cloudflare Access team domain (set together with `REPOPEEK_ACCESS_AUD`) |
 | `REPOPEEK_ACCESS_AUD` | unset | Cloudflare Access application AUD |
 | `REPOPEEK_ACCESS_EMAILS` | empty | Optional comma-separated e-mail allow-list |
+| `REPOPEEK_OAUTH_ALLOWED_REDIRECT_URIS` | empty (refuse all OAuth) | Comma-separated exact OAuth `redirect_uri` allowlist bound by the operator |
 | `REPOPEEK_AUTH_SOCKET` | unset | Auth-module caller socket (module mode + wrapped store key) |
 | `REPOPEEK_WRAP_KEY_NAME` | unset | Auth-module wrap key name |
 | `REPOPEEK_MODULE_ITEMS` | empty | Comma-separated `owner=item` for auth-module mode |

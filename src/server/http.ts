@@ -16,7 +16,7 @@ import { RepoRegistry } from '../repo/repos.js';
 import { registerTools } from '../tools/register.js';
 import { StoreCipher } from '../utils/store-cipher.js';
 import { accessConfigFromEnv, makeAccessVerifier, type AccessConfig } from './cf-access.js';
-import { mountOAuth, publicOrigin, sha256Hex } from './oauth.js';
+import { mountOAuth, parseAllowedRedirectUris, publicOrigin, sha256Hex } from './oauth.js';
 
 export const DEFAULT_PORT = 39230;
 
@@ -31,6 +31,8 @@ export type HttpAppOptions = {
   cipher?: StoreCipher;
   /** Overrides REPOPEEK_ACCESS_* (tests). */
   access?: AccessConfig;
+  /** Exact OAuth redirect URIs bound by the operator (tests; production uses REPOPEEK_OAUTH_ALLOWED_REDIRECT_URIS). */
+  allowedRedirectUris?: string[];
 };
 
 const jsonRpcError = (code: number, message: string) => ({
@@ -67,6 +69,8 @@ export function createHttpApp(options: HttpAppOptions = {}): express.Express {
         const cfg = options.access ?? accessConfigFromEnv(process.env);
         return cfg ? makeAccessVerifier(cfg) : undefined;
       })(),
+      allowedRedirectUris:
+        options.allowedRedirectUris ?? parseAllowedRedirectUris(process.env.REPOPEEK_OAUTH_ALLOWED_REDIRECT_URIS),
     });
   } else if (options.authToken === undefined) {
     console.warn('[repopeek-mcp] WARNING: No REPOPEEK_TOKEN_SHA256 set. The MCP endpoint is completely open!');
@@ -124,9 +128,10 @@ function isDirectRun(): boolean {
 }
 
 if (isDirectRun()) {
-  // Guard (unauthenticated access to private code): never listen open. Leaves by setting the digest and restarting.
-  if (!process.env.REPOPEEK_TOKEN_SHA256) {
-    console.error('[repopeek-mcp] REPOPEEK_TOKEN_SHA256 is required for the HTTP server');
+  // Guard (unauthenticated access to private code): never listen open. Leaves by setting a valid 64-hex digest and restarting.
+  const tokenDigest = (process.env.REPOPEEK_TOKEN_SHA256 ?? '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(tokenDigest)) {
+    console.error('[repopeek-mcp] REPOPEEK_TOKEN_SHA256 must be a 64-hex SHA-256 digest');
     process.exit(1);
   }
   const PORT = parseInt(process.env.PORT || String(DEFAULT_PORT), 10);
