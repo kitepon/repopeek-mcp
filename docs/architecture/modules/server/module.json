@@ -1,0 +1,32 @@
+{
+  "title": "HTTP/MCP Server, Cloudflare Access & OAuth 2.1",
+  "owner": "Sin",
+  "botId": "bot-998a25a4",
+  "scope": "HTTP transport, Bearer/OAuth 2.1 auth, Cloudflare Access JWT verification, health checks, container packaging and deploy scripts.",
+  "external": false,
+  "provides": [
+    "http-mcp-endpoint",
+    "oauth-provider",
+    "cf-access-verifier"
+  ],
+  "uses": [
+    {
+      "module": "tools",
+      "port": "mcp-tool-registration"
+    },
+    {
+      "module": "repo",
+      "port": "repo-config-and-sync"
+    },
+    {
+      "module": "utils",
+      "port": "encrypted-store-and-auth-client"
+    }
+  ],
+  "source": [
+    "src/server",
+    "deploy",
+    "Dockerfile",
+    "docker-compose.yml"
+  ]
+}

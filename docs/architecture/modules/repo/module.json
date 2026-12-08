@@ -1,0 +1,20 @@
+{
+  "title": "Read-Only Git Mirror & Query Engine",
+  "owner": "Sin",
+  "botId": "bot-998a25a4",
+  "scope": "Allowlisted repository configuration, read-only git command execution, and auth-mediated GitHub mirror sync.",
+  "external": false,
+  "provides": [
+    "repo-config-and-sync",
+    "read-only-git-queries"
+  ],
+  "uses": [
+    {
+      "module": "utils",
+      "port": "encrypted-store-and-auth-client"
+    }
+  ],
+  "source": [
+    "src/repo"
+  ]
+}

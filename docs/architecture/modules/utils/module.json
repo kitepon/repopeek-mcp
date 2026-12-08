@@ -1,0 +1,14 @@
+{
+  "title": "Auth-Mediation Client & Encrypted Store",
+  "owner": "Sin",
+  "botId": "bot-998a25a4",
+  "scope": "Unix-socket auth-mediation client and AES-GCM encrypted JSON persistence for OAuth state.",
+  "external": false,
+  "provides": [
+    "encrypted-store-and-auth-client"
+  ],
+  "uses": [],
+  "source": [
+    "src/utils"
+  ]
+}
