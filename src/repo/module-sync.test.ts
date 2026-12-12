@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -41,7 +41,8 @@ git(work, 'tag', 'v1');
 type Req = { op: string; name: string; method: string; path: string; headers: Record<string, string> };
 
 /** GitHub REST for repo fix/repo, served from `work`, behind the module's http op wire. */
-async function fakeModule(opts: { truncateRecursive?: boolean; refuse?: boolean } = {}) {
+type FakeOpts = { truncateRecursive?: boolean; refuse?: boolean; truncateBlob?: string; blobStatus?: number; gone?: boolean };
+async function fakeModule(opts: FakeOpts = {}) {
   const path = join(mkdtempSync(join(root, 'sock-')), 'repopeek-mcp.sock');
   const seen: Req[] = [];
   const out = (...args: string[]) => git(work, ...args);
@@ -63,7 +64,7 @@ async function fakeModule(opts: { truncateRecursive?: boolean; refuse?: boolean 
     }
     const [p, query] = req.path.slice(prefix.length).split('?') as [string, string | undefined];
     let m: RegExpExecArray | null;
-    if (p === '') return json({ default_branch: 'main' });
+    if (p === '') return opts.gone ? ok('{"message":"Not Found"}', 404) : json({ default_branch: 'main' });
     if ((m = /^\/commits\/(.+)$/.exec(p))) {
       try {
         return ok(out('rev-parse', '--verify', '--quiet', `${decodeURIComponent(m[1]!)}^{commit}`).toString('utf8').trim());
@@ -79,7 +80,15 @@ async function fakeModule(opts: { truncateRecursive?: boolean; refuse?: boolean 
       if (recursive && opts.truncateRecursive) return json({ sha: m[1], truncated: true, tree: entries(m[1]!, true).slice(0, 2) });
       return json({ sha: m[1], truncated: false, tree: entries(m[1]!, recursive) });
     }
-    if ((m = /^\/git\/blobs\/([0-9a-f]{40})$/.exec(p))) return ok(out('cat-file', 'blob', m[1]!));
+    if ((m = /^\/git\/blobs\/([0-9a-f]{40})$/.exec(p))) {
+      if (opts.blobStatus) return ok('{"message":"Server Error"}', opts.blobStatus);
+      const body = out('cat-file', 'blob', m[1]!);
+      // The module's answer cap: the first bytes only, flagged truncated.
+      if (opts.truncateBlob && m[1] === out('rev-parse', 'HEAD:' + opts.truncateBlob).toString('utf8').trim()) {
+        return { ...ok(body.subarray(0, 2)), truncated: true };
+      }
+      return ok(body);
+    }
     return ok('{"message":"Not Found"}', 404);
   };
   const server: Server = createServer((sock) => {
@@ -129,7 +138,7 @@ test('module mode mirrors trees and blobs with GitHub ids and serves the tools f
 
   const list = await call('list_files', { repo: 'fix/repo' });
   assert.equal(list.isError, undefined, list.text);
-  assert.match(list.text, /^fix\/repo@main \([0-9a-f]{7}\)/);
+  assert.match(list.text, new RegExp('^fix/repo@main \\(GitHub ' + git(work, 'rev-parse', 'HEAD').toString().trim() + '\\)'));
   assert.match(list.text, /^src\/a\.ts {2}\(\d+ bytes\)$/m);
   assert.doesNotMatch(list.text, /\.env/);
   // Every tree id equals the source's, so the whole snapshot is byte-identical.
@@ -139,7 +148,7 @@ test('module mode mirrors trees and blobs with GitHub ids and serves the tools f
   assert.match((await call('read_file', { repo: 'fix/repo', path: 'src/a.ts' })).text, /1\texport const a = "needle";/);
   assert.match((await call('read_file', { repo: 'fix/repo', path: '.env' })).text, /^Error:/);
   assert.match((await call('grep', { repo: 'fix/repo', query: 'needle' })).text, /^src\/deep\/b\.ts:1: needle deep$/m);
-  assert.match((await call('list_repos')).text, /fix\/repo {2}default_branch=main {2}source=module/);
+  assert.match((await call('list_repos')).text, /fix\/repo {2}default_branch=main {2}github=[0-9a-f]{40} {2}source=module$/m);
 
   // Only accept and user-agent go out; the item adds the credential. 7 distinct blobs (the twin file once).
   for (const r of mod.seen) {
@@ -178,4 +187,57 @@ test('a module refusal is a text error', async (t) => {
   const r = await call('list_files', { repo: 'fix/repo' });
   assert.equal(r.isError, true);
   assert.match(r.text, /^Error: could not sync fix\/repo through the auth module \(/);
+});
+
+test('a blob over the module answer cap stays out of the mirror; the rest syncs and the tools name it', async (t) => {
+  const mod = await fakeModule({ truncateBlob: 'src/deep/b.ts' });
+  t.after(() => mod.server.close());
+  const { call, mirror } = await connect(mod.path);
+  const list = await call('list_files', { repo: 'fix/repo' });
+  assert.equal(list.isError, undefined, list.text);
+  assert.equal(git(mirror, 'rev-parse', 'HEAD^{tree}').toString(), git(work, 'rev-parse', 'HEAD^{tree}').toString());
+  assert.match(list.text, /^src\/deep\/b\.ts {2}\(too large to mirror\)$/m);
+  assert.match((await call('read_file', { repo: 'fix/repo', path: 'src/a.ts' })).text, /1\texport const a/);
+  const big = await call('read_file', { repo: 'fix/repo', path: 'src/deep/b.ts' });
+  assert.equal(big.isError, true);
+  assert.match(big.text, /^Error: "src\/deep\/b\.ts" at main \(GitHub [0-9a-f]{40}\) is too large to mirror/);
+  const g = await call('grep', { repo: 'fix/repo', query: 'needle' });
+  assert.match(g.text, /^README\.md:2: hello needle$/m);
+  assert.match(g.text, /^\[not searched, too large to mirror: src\/deep\/b\.ts\]$/m);
+});
+
+test('a failed sync keeps serving the old snapshot but labels it stale with the GitHub sha', async (t) => {
+  const opts: FakeOpts = {};
+  const mod = await fakeModule(opts);
+  t.after(() => mod.server.close());
+  const { call, registry } = await connect(mod.path);
+  const first = git(work, 'rev-parse', 'HEAD').toString().trim();
+  assert.doesNotMatch((await call('list_files', { repo: 'fix/repo' })).text, /WARNING/);
+  put('stale.txt', 'new\n');
+  git(work, 'add', '-A');
+  git(work, 'commit', '-qm', 'stale');
+  const upstream = git(work, 'rev-parse', 'HEAD').toString().trim();
+  opts.blobStatus = 500;
+  await registry.syncAll();
+  const r = await call('read_file', { repo: 'fix/repo', path: 'README.md' });
+  assert.match(r.text, new RegExp('^WARNING: stale mirror, GitHub is at ' + upstream + '; the last sync \\(.+\\) failed: could not sync fix/repo'));
+  assert.match(r.text, new RegExp('^fix/repo@main \\(GitHub ' + first + '\\) README\\.md', 'm'));
+  assert.match((await call('list_repos')).text, new RegExp('github=' + first + '  source=module  WARNING: stale mirror, GitHub is at ' + upstream));
+  opts.blobStatus = undefined;
+  await registry.syncAll();
+  const fresh = await call('read_file', { repo: 'fix/repo', path: 'stale.txt' });
+  assert.match(fresh.text, new RegExp('^fix/repo@main \\(GitHub ' + upstream + '\\)'));
+});
+
+test('a mirror whose repository GitHub answers 404 for is removed by the sync loop', async (t) => {
+  const opts: FakeOpts = {};
+  const mod = await fakeModule(opts);
+  t.after(() => mod.server.close());
+  const { call, registry, mirror } = await connect(mod.path);
+  await call('list_files', { repo: 'fix/repo' });
+  assert.match((await call('list_repos')).text, /fix\/repo/);
+  opts.gone = true;
+  await registry.syncAll();
+  assert.equal(existsSync(mirror), false);
+  assert.match((await call('list_repos')).text, /\(none yet\)/);
 });

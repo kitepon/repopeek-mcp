@@ -35,6 +35,9 @@ const SNAPSHOT_ENV = {
 const REF_SEGMENT = /^[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*$/;
 const isSafeRef = (ref: string) => !ref.includes('..') && ref.split('/').every((s) => REF_SEGMENT.test(s));
 
+/** GitHub answered 404 for the repository itself: deleted, renamed or no longer granted to the item. */
+export class RepoGone extends ToolError {}
+
 const fail = (r: ModuleRepo, reason: string) =>
   new ToolError(`Error: could not sync ${r.label} through the auth module (${reason}).`);
 
@@ -156,7 +159,10 @@ async function fetchBlobs(r: ModuleRepo, shas: string[]): Promise<void> {
       const sha = shas[next++]!;
       try {
         const path = `/git/blobs/${sha}`;
-        const body = check(r, path, await get(r, path, 'application/vnd.github.raw+json'));
+        const res = await get(r, path, 'application/vnd.github.raw+json');
+        // Larger than the module's answer cap (GitHub ignores Range here): the blob stays absent and the tools say so.
+        if (res.truncated) continue;
+        const body = check(r, path, res);
         const id = (await runGit([...r.git, 'hash-object', '-w', '--no-filters', '--stdin'], { input: body })).toString('utf8').trim();
         if (id !== sha) throw fail(r, `blob ${sha} came back as ${id}`);
       } catch (err) {
@@ -184,9 +190,9 @@ async function syncTree(r: ModuleRepo, root: string): Promise<void> {
     const entries = trees.get(sha);
     if (!entries) throw fail(r, `tree ${sha} is missing from the answer`);
     for (const e of entries) if (e.type === 'tree') await writeTree(e.sha);
-    // Submodule (commit) entries are kept as gitlinks; mktree does not require their objects.
+    // --missing: gitlinks and oversized blobs have no object here; the id check below still proves the tree.
     const input = entries.map((e) => `${e.mode} ${e.type} ${e.sha}\t${e.name}\0`).join('');
-    const id = (await runGit([...r.git, 'mktree', '-z'], { input })).toString('utf8').trim();
+    const id = (await runGit([...r.git, 'mktree', '-z', '--missing'], { input })).toString('utf8').trim();
     if (id !== sha) throw fail(r, `rebuilt tree ${id} does not match GitHub's ${sha}`);
     have.add(sha);
   };
@@ -203,13 +209,16 @@ async function syncCommit(r: ModuleRepo, gh: string): Promise<string> {
   return out.toString('utf8').trim();
 }
 
-/** Syncs the default branch into refs/heads/<branch> and points HEAD at it. */
-export async function syncDefaultBranch(r: ModuleRepo): Promise<void> {
-  const meta = await getJson<{ default_branch?: unknown }>(r, '');
+/** Syncs the default branch into refs/heads/<branch> and points HEAD at it; `seen.upstream` gets GitHub's head sha. */
+export async function syncDefaultBranch(r: ModuleRepo, seen: { upstream?: string } = {}): Promise<void> {
+  const root = await get(r, '');
+  if (!root.truncated && root.status === 404) throw new RepoGone(`Error: ${r.label} is not on GitHub (404).`);
+  const meta = parse<{ default_branch?: unknown }>(r, '', check(r, '', root));
   const branch = meta.default_branch;
   if (typeof branch !== 'string' || !isSafeRef(branch)) throw fail(r, 'the repository answer has no usable default_branch');
   const gh = await commitSha(r, branch);
   if (!gh) throw fail(r, `default branch ${branch} not found`);
+  seen.upstream = gh;
   const local = await syncCommit(r, gh);
   await runGit([...r.git, 'update-ref', `refs/heads/${branch}`, local]);
   await runGit([...r.git, 'symbolic-ref', 'HEAD', `refs/heads/${branch}`]);
@@ -220,4 +229,10 @@ export async function resolveModuleRef(r: ModuleRepo, ref: string): Promise<stri
   if (!isSafeRef(ref)) return undefined;
   const gh = await commitSha(r, ref);
   return gh && syncCommit(r, gh);
+}
+
+/** The GitHub commit a local snapshot mirrors, read from its "GitHub commit <sha>" message. */
+export async function mirroredCommit(git: string[], sha: string): Promise<string | undefined> {
+  const out = await runGit([...git, 'log', '-1', '--format=%s', sha]).catch(() => undefined);
+  return /^GitHub commit ([0-9a-f]{40})$/.exec(out?.toString('utf8').trim() ?? '')?.[1];
 }

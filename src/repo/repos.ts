@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { matchesAllowlist, REPO_NAME, type Config } from './config.js';
 import { githubCredentialEnv, runGit, ToolError } from './git.js';
-import { resolveModuleRef, syncDefaultBranch, type ModuleRepo } from './module-sync.js';
+import { mirroredCommit, RepoGone, resolveModuleRef, syncDefaultBranch, type ModuleRepo } from './module-sync.js';
 
 export type SourceMode = 'local' | 'github' | 'module';
 
@@ -18,15 +18,23 @@ export type RepoSource = {
   git: string[];
   /** Module mode: a ref the mirror lacks, synced on demand; resolves the local commit sha or undefined. */
   resolveRef?: (ref: string) => Promise<string | undefined>;
+  /** Module mode: the GitHub commit a local snapshot mirrors. */
+  mirrorOf?: (sha: string) => Promise<string | undefined>;
+  /** Module mode: the last default-branch sync failed, so the mirror may be behind GitHub. */
+  stale?: SyncFailure;
 };
 
-export type RepoListing = { name: string; mode: SourceMode; defaultBranch?: string; error?: string };
+/** When the last sync failed, why, and GitHub's head sha if the sync got that far. */
+export type SyncFailure = { at: string; error: string; upstream?: string };
+
+export type RepoListing = { name: string; mode: SourceMode; defaultBranch?: string; error?: string; github?: string; stale?: SyncFailure };
 
 const CLONE_TIMEOUT_MS = 30 * 60_000;
 
 export class RepoRegistry {
   private readonly clones = new Map<string, Promise<void>>();
   private readonly syncs = new Map<string, Promise<void>>();
+  private readonly failures = new Map<string, SyncFailure>();
   private readonly cloneUrl: (name: string) => string;
 
   constructor(
@@ -59,7 +67,14 @@ export class RepoRegistry {
       const repo = this.moduleRepo(canonical);
       const synced = await runGit([...repo.git, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}']).then(() => true, () => false);
       if (!synced) await this.syncModule(canonical);
-      return { name: canonical, mode: 'module', git: repo.git, resolveRef: (ref) => resolveModuleRef(repo, ref) };
+      return {
+        name: canonical,
+        mode: 'module',
+        git: repo.git,
+        resolveRef: (ref) => resolveModuleRef(repo, ref),
+        mirrorOf: (sha) => mirroredCommit(repo.git, sha),
+        stale: this.failures.get(canonical.toLowerCase()),
+      };
     }
     await this.ensureClone(canonical, dir);
     return { name: canonical, mode: 'github', git: ['-C', dir] };
@@ -77,7 +92,15 @@ export class RepoRegistry {
           await mkdir(dirname(dir), { recursive: true });
           await runGit(['init', '--bare', '--quiet', dir]);
         }
-        await syncDefaultBranch(repo);
+        const seen: { upstream?: string } = {};
+        try {
+          await syncDefaultBranch(repo, seen);
+          this.failures.delete(key);
+        } catch (err) {
+          const error = err instanceof Error ? err.message.replace(/^Error: /, '') : String(err);
+          this.failures.set(key, { at: new Date().toISOString(), error, upstream: seen.upstream });
+          throw err;
+        }
       })().finally(() => this.syncs.delete(key));
       this.syncs.set(key, p);
     }
@@ -119,7 +142,8 @@ export class RepoRegistry {
         try {
           const src = await this.resolve(name);
           const head = await runGit([...src.git, 'symbolic-ref', '--quiet', '--short', 'HEAD']).catch(() => undefined);
-          return { name, mode, defaultBranch: head?.toString('utf8').trim() || 'HEAD (detached)' };
+          const github = await src.mirrorOf?.('HEAD');
+          return { name, mode, defaultBranch: head?.toString('utf8').trim() || 'HEAD (detached)', github, stale: src.stale };
         } catch (err) {
           return { name, mode, error: err instanceof Error ? err.message.replace(/^Error: /, '') : String(err) };
         }
@@ -141,7 +165,14 @@ export class RepoRegistry {
     const modules = new Map<string, string>();
     for (const name of [...explicit, ...onDisk]) if (this.modeOf(name) === 'module') modules.set(name.toLowerCase(), name);
     for (const name of modules.values()) {
-      await this.syncModule(name).catch((err) => console.error(`[repopeek] ${err instanceof Error ? err.message : String(err)}`));
+      await this.syncModule(name).catch(async (err) => {
+        console.error(`[repopeek] ${err instanceof Error ? err.message : String(err)}`);
+        // The mirror is a cache of a repo GitHub no longer serves: drop it so it leaves list_repos and the loop.
+        if (err instanceof RepoGone) {
+          await rm(this.cloneDir(name), { recursive: true, force: true });
+          this.failures.delete(name.toLowerCase());
+        }
+      });
     }
     for (const name of onDisk.filter((n) => this.modeOf(n) === 'github')) {
       await runGit(

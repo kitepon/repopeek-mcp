@@ -9,8 +9,12 @@ Common arguments:
 - `ref`: branch, tag or commit; default `HEAD` (the default branch of a bare clone). Resolved once to a commit;
   output headers show `ref (short sha)`. A ref starting with `-` or containing `:` is refused.
   Module mode (`source=module`): the default branch is the last synced snapshot; any other branch, tag or GitHub
-  commit sha is looked up through the auth module on each call. The sha in headers is a local snapshot commit (its
-  message names the GitHub commit), and there is no history, so `HEAD~1` or `main^` are not found.
+  commit sha is looked up through the auth module on each call. Headers show `ref (GitHub <full sha>)`, the GitHub
+  commit the snapshot mirrors, and there is no history, so `HEAD~1` or `main^` are not found. When the last sync of
+  the default branch failed and GitHub may be ahead, a default-branch result starts with
+  `WARNING: stale mirror, GitHub is at <sha>; the last sync (<ISO time>) failed: <reason>` (`GitHub may be ahead`
+  when the sync failed before it learned GitHub's sha). A file larger than the auth module's answer cap is not
+  mirrored: list_files shows it as `(too large to mirror)`, read_file refuses it, grep skips it and says so.
 - `path`: repository-relative, `/`-separated. Leading `./` and trailing `/` are ignored; `""` or `.` is the root.
   A `..` segment or a leading `/` is refused.
 
@@ -28,13 +32,16 @@ No arguments. Output:
 Allowed repositories:
 kitepon/BellTeam  default_branch=main  source=local
 kitepon/tools  default_branch=main  source=github
+kitepon/app  default_branch=main  github=<40-hex sha>  source=module
 Patterns (any repository of the owner; pass the full owner/name):
 kitepon/*
 ```
 
 `source` is `local`, `github` or `module` (read through an auth module, owners in `REPOPEEK_MODULE_ITEMS`).
 A github-mode repo whose clone failed (or a module-mode repo whose first sync failed) shows `unavailable (<reason>)`
-instead of `default_branch`. With only `owner/*` patterns and nothing cloned yet, the repository list reads
+instead of `default_branch`. A module-mode row names the mirrored GitHub commit (`github=`) and ends with the
+stale warning above when its last sync failed. A module mirror whose repository GitHub answers 404 for is deleted
+by the sync loop and leaves the list. With only `owner/*` patterns and nothing cloned yet, the repository list reads
 `(none yet)`. For `owner/*` patterns, repositories appear once they have been cloned or synced: the module item's
 base (`/repos/<owner>`) offers no repository list, so module mode cannot enumerate the owner's repositories. Empty allowlist:
 `No repositories are allowed (ALLOWED_REPOS is empty).` (not an error).
@@ -116,6 +123,7 @@ No hits: header plus `No matches.` More hits than the cap:
 | absolute path | `Error: invalid path "<path>": absolute paths are not allowed.` |
 | glob magic | `Error: invalid glob "<glob>": pathspec magic (leading ":") is not allowed.` |
 | secret path | `Error: "<path>" matches a secret-file pattern and is blocked.` |
+| file too large to mirror (module mode) | `Error: "<path>" at <ref> (GitHub <sha>) is too large to mirror through the auth module, so it cannot be read here.` |
 | missing path | `Error: "<path>" not found at <ref> (<short sha>).` |
 | read_file on a directory | `Error: "<path>" is a directory; use list_files.` |
 | list_files on a file | `Error: "<path>" is a file; use read_file.` |
