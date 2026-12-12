@@ -4,7 +4,7 @@
 
 import { isSecretPath, type Config } from '../repo/config.js';
 import { checkPath, checkRef, GitError, runGit, spawnGit, ToolError } from '../repo/git.js';
-import type { RepoRegistry, RepoSource } from '../repo/repos.js';
+import type { RepoRegistry, RepoSource, SyncFailure } from '../repo/repos.js';
 
 export type ToolContext = { cfg: Config; registry: RepoRegistry };
 
@@ -29,9 +29,21 @@ async function resolveCommit(src: RepoSource, rawRef: string | undefined): Promi
     const head = await runGit([...src.git, 'symbolic-ref', '--quiet', '--short', 'HEAD']).catch(() => undefined);
     label = head?.toString('utf8').trim() || ref;
   }
-  const at = `${label} (${sha.slice(0, 7)})`;
-  return { sha, at, header: `${src.name}@${at}` };
+  const github = await src.mirrorOf?.(sha); // module mode: name GitHub's commit, not the local snapshot
+  const at = `${label} (${github ? `GitHub ${github}` : sha.slice(0, 7)})`;
+  const warning = ref === 'HEAD' ? staleNote(src.stale, github) : '';
+  return { sha, at, header: `${warning ? `${warning}\n` : ''}${src.name}@${at}` };
 }
+
+/** A warning when the last default-branch sync failed and GitHub may be ahead of `mirrored`; '' otherwise. */
+function staleNote(s: SyncFailure | undefined, mirrored: string | undefined): string {
+  if (!s || (s.upstream && s.upstream === mirrored)) return '';
+  const ahead = s.upstream ? `GitHub is at ${s.upstream}` : 'GitHub may be ahead';
+  return `WARNING: stale mirror, ${ahead}; the last sync (${s.at}) failed: ${s.error}`;
+}
+
+const tooLarge = (path: string, c: Commit) =>
+  new ToolError(`Error: "${path}" at ${c.at} is too large to mirror through the auth module, so it cannot be read here.`);
 
 function refuseSecret(cfg: Config, path: string): void {
   if (path && isSecretPath(cfg.secretPatterns, path)) {
@@ -39,11 +51,13 @@ function refuseSecret(cfg: Config, path: string): void {
   }
 }
 
-/** 'blob' | 'tree' | 'commit', or undefined when the path does not exist at that commit. */
+/** 'blob' | 'tree' | 'commit', 'missing' (in the tree, object not mirrored), or undefined when the path does not exist. */
 async function objectType(src: RepoSource, c: Commit, path: string): Promise<string | undefined> {
   if (!path) return 'tree';
   const out = await runGit([...src.git, 'cat-file', '-t', `${c.sha}:${path}`]).catch(() => undefined);
-  return out?.toString('utf8').trim();
+  if (out) return out.toString('utf8').trim();
+  const listed = await runGit([...src.git, 'rev-parse', '--verify', '--quiet', `${c.sha}:${path}`]).then(() => true, () => false);
+  return listed ? 'missing' : undefined;
 }
 
 const notFound = (path: string, c: Commit) => new ToolError(`Error: "${path}" not found at ${c.at}.`);
@@ -55,7 +69,9 @@ export async function listRepos(ctx: ToolContext): Promise<string> {
   const { repos, patterns } = await ctx.registry.list();
   const lines = ['Allowed repositories:'];
   for (const r of repos) {
-    lines.push(`${r.name}  ${r.error ? `unavailable (${r.error})` : `default_branch=${r.defaultBranch}`}  source=${r.mode}`);
+    const stale = staleNote(r.stale, r.github);
+    const state = r.error ? `unavailable (${r.error})` : `default_branch=${r.defaultBranch}${r.github ? `  github=${r.github}` : ''}`;
+    lines.push(`${r.name}  ${state}  source=${r.mode}${stale ? `  ${stale}` : ''}`);
   }
   if (!repos.length) lines.push('(none yet)');
   if (patterns.length) {
@@ -86,7 +102,9 @@ export async function listFiles(
     if (segs.some((s) => EXCLUDED_DIRS.has(s)) || isSecretPath(ctx.cfg.secretPatterns, rel)) continue;
     if (args.max_depth && segs.length > args.max_depth) continue;
     const full = path ? `${path}/${rel}` : rel;
-    const text = kind === 'tree' ? `${full}/` : kind === 'commit' ? `${full}  (submodule)` : `${full}  (${size} bytes)`;
+    const text =
+      kind === 'tree' ? `${full}/` : kind === 'commit' ? `${full}  (submodule)`
+      : /^\d+$/.test(size ?? '') ? `${full}  (${size} bytes)` : `${full}  (too large to mirror)`;
     entries.push({ depth: segs.length, text });
   }
   const cap = ctx.cfg.caps.listMaxEntries;
@@ -116,6 +134,7 @@ async function renderFile(
   const type = await objectType(src, c, path);
   if (!type) throw notFound(path, c);
   if (type === 'tree') throw new ToolError(`Error: "${path || '/'}" is a directory; use list_files.`);
+  if (type === 'missing') throw tooLarge(path, c);
   if (type !== 'blob') throw notFound(path, c);
   const data = await runGit([...src.git, 'cat-file', 'blob', `${c.sha}:${path}`]);
   if (data.subarray(0, 8000).includes(0)) {
@@ -218,6 +237,7 @@ export async function grep(
   const src = await ctx.registry.resolve(args.repo);
   const c = await resolveCommit(src, args.ref);
   const type = await objectType(src, c, path);
+  if (type === 'missing') throw tooLarge(path, c);
   if (!type || (type !== 'tree' && type !== 'blob')) throw notFound(path, c);
   // A directory is searched as the tree <sha>:<dir>; a single file as its parent tree limited to its name.
   const slash = path.lastIndexOf('/');
@@ -273,6 +293,11 @@ export async function grep(
   });
   if (!stopped && buf) take(buf);
   if (!stopped && code !== 0 && code !== 1) throw new GitError(stderr || `exit ${code}`, code);
+  // git grep reports blobs the mirror lacks (too large to mirror) on stderr and searches the rest.
+  const unread = [...stderr.matchAll(/^error: '([^']*)': unable to read/gm)]
+    .map((m) => m[1]!.slice(treeish.length).replace(/^[:/]/, ''))
+    .map((rel) => (dir ? `${dir}/${rel}` : rel))
+    .filter((file) => !isSecretPath(ctx.cfg.secretPatterns, file));
 
   const where = [path && `path=${path}`, glob && `glob=${glob}`].filter(Boolean).join(' ');
   const lines = [
@@ -282,5 +307,6 @@ export async function grep(
   if (more) {
     lines.push(`[stopped at max_results=${max}; narrow with path or glob, or raise max_results (hard max ${caps.grepMaxResultsLimit})]`);
   }
+  if (unread.length) lines.push(`[not searched, too large to mirror: ${[...new Set(unread)].join(', ')}]`);
   return lines.join('\n');
 }

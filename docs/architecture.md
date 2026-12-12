@@ -16,8 +16,8 @@ external auth module (module mode, optional), or an existing local repository; t
 | `src/utils/encrypted-json.ts` | `readEncryptedJson`, `writeEncryptedJson` | `oauth.ts` | `StoreCipher`, fs |
 | `src/repo/config.ts` | `loadConfig(env)`, `matchesAllowlist`, `isSecretPath`, `globToRegExp` | `http.ts`, `repos.ts`, `tools.ts` | none |
 | `src/repo/git.ts` | `runGit(args, opts)` (optional stdin `input`), `spawnGit(args, opts)`, `githubCredentialEnv(token)`, `checkPath`, `checkRef`, `ToolError` | `repos.ts`, `module-sync.ts`, `tools.ts` | `git` via `execFile` / `spawn` (argument arrays, no shell) |
-| `src/repo/module-sync.ts` | `syncDefaultBranch(repo)`, `resolveModuleRef(repo, ref)` | `repos.ts` | `moduleGet`, `runGit` (`init`, `cat-file --batch-check`, `hash-object -w`, `mktree`, `commit-tree`, `update-ref`, `symbolic-ref`) |
-| `src/repo/repos.ts` | `RepoRegistry` (`resolve`, `list`, `syncAll`, `syncModule`, `startFetchLoop`) | `http.ts`, `tools.ts` | `runGit`, `githubCredentialEnv`, `matchesAllowlist`, `syncDefaultBranch`, `resolveModuleRef` |
+| `src/repo/module-sync.ts` | `syncDefaultBranch(repo, seen)`, `resolveModuleRef(repo, ref)`, `mirroredCommit(git, sha)`, `RepoGone` | `repos.ts` | `moduleGet`, `runGit` (`init`, `cat-file --batch-check`, `hash-object -w`, `mktree --missing`, `commit-tree`, `update-ref`, `symbolic-ref`, `log -1`) |
+| `src/repo/repos.ts` | `RepoRegistry` (`resolve`, `list`, `syncAll`, `syncModule`, `startFetchLoop`); owns the per-repo last sync failure (`SyncFailure`, in memory) | `http.ts`, `tools.ts` | `runGit`, `githubCredentialEnv`, `matchesAllowlist`, `syncDefaultBranch`, `resolveModuleRef`, `mirroredCommit` |
 | `src/tools/tools.ts` | `listRepos`, `listFiles`, `readFile`, `readFiles`, `grep` (each returns text) | `register.ts`, tests | `RepoRegistry.resolve`, `RepoSource.resolveRef` (module mode), `runGit`, `spawnGit`, `isSecretPath`, `checkPath`, `checkRef` |
 | `src/tools/register.ts` | `registerTools(server, ctx)` | `http.ts` | `tools.ts`, MCP SDK `registerTool` |
 
@@ -38,7 +38,7 @@ inside `REPOPEEK_DATA_DIR/repos`, and the encrypted OAuth store.
 | 5 | `RepoRegistry.resolve` | `owner/name` | name syntax check, allowlist (`ALLOWED_REPOS`, empty = refuse all), source lookup: local path from `REPOPEEK_LOCAL_REPOS`; else module mode when the owner has an item in `REPOPEEK_MODULE_ITEMS` (mirror synced on first use); otherwise github bare clone (cloned on first use) |
 | 6 | `checkRef` / `checkPath` | ref, path, glob | refuse leading `-` refs, `..` segments, absolute paths, pathspec magic; secret-path patterns refused |
 | 7 | `runGit` / `spawnGit` | argument array | `git rev-parse --verify --end-of-options <ref>^{commit}` then `ls-tree` / `cat-file blob` / `grep` against `<sha>` or `<sha>:<path>`; never a shell, never the working tree. Module mode only: a ref the mirror does not know goes to `RepoSource.resolveRef` (module sync, on-demand ref) before "ref not found" |
-| 8 | `tools.ts` formatter | git output | secret paths and vendor dirs filtered, caps applied, line numbers added, binary detected, truncation hint appended |
+| 8 | `tools.ts` formatter | git output | secret paths and vendor dirs filtered, caps applied, line numbers added, binary detected, truncation hint appended. Module mode: header names the mirrored GitHub commit; a default-branch read after a failed sync starts with the stale warning; blobs absent from the mirror are named (`too large to mirror`) |
 | 9 | response | text | `content: [{type: "text", text}]` (several text blocks for `read_files`); never resource / embedded resource / image |
 
 ### Background fetch loop (github mode)
@@ -63,13 +63,13 @@ backend.
 
 | Step | Where | Request (`{op:'http', name:<item>, method:'GET', path, headers:{accept, user-agent}}`; path is the full API path `/repos/<owner>/<name>/...`, written `/<name>/...` below) | Action / failure |
 |---|---|---|---|
-| 0 | `moduleGet` | | answer `{outcome:'granted', status, headers, body (base64), truncated}`; any other outcome, a `truncated` answer or an unexpected status is a sync failure. Only `accept` and `user-agent` are sent; no redirect is followed by the module |
+| 0 | `moduleGet` | | answer `{outcome:'granted', status, headers, body (base64), truncated}`; any other outcome, a `truncated` answer (except a blob, step 5) or an unexpected status is a sync failure. Only `accept` and `user-agent` are sent; no redirect is followed by the module |
 | 1 | `syncDefaultBranch` | `/<name>` (repo root) | `default_branch` |
 | 2 | `commitSha` | `/<name>/commits/<ref>`, `accept: application/vnd.github.sha` | GitHub commit sha (40 hex); 404/422 = ref unknown |
 | 3 | `syncCommit` | `/<name>/git/commits/<sha>` | root tree sha; if that tree object is already in the mirror, skip to step 7 |
 | 4 | `syncTree` | `/<name>/git/trees/<tree>?recursive=1` | entries grouped per tree. GitHub `truncated: true` (or a module-truncated answer) falls back to `/<name>/git/trees/<sha>` per subtree, skipping subtrees the mirror already has |
-| 5 | blobs | `/<name>/git/blobs/<sha>`, `accept: application/vnd.github.raw+json` | only blobs missing from the mirror (`cat-file --batch-check`), 4 at a time; `hash-object -w --stdin` and the id must equal the sha. Submodule entries (`commit`) are not fetched |
-| 6 | trees | | `mktree -z` bottom-up for every missing tree; each id must equal GitHub's tree sha, the root included |
+| 5 | blobs | `/<name>/git/blobs/<sha>`, `accept: application/vnd.github.raw+json` | only blobs missing from the mirror (`cat-file --batch-check`), 4 at a time; `hash-object -w --stdin` and the id must equal the sha. A `truncated` blob answer (file over the module's answer cap; GitHub ignores `Range` on this endpoint) is skipped and the blob stays absent. Submodule entries (`commit`) are not fetched |
+| 6 | trees | | `mktree -z --missing` bottom-up for every missing tree; each id must equal GitHub's tree sha, the root included |
 | 7 | commit | | `commit-tree --no-gpg-sign` with fixed author/committer/date and message `GitHub commit <sha>`: deterministic local snapshot commit, no parents (no history) |
 | 8 | refs | | default branch: `update-ref refs/heads/<branch>` and `symbolic-ref HEAD`. Other refs (tags, branches, GitHub shas): steps 2, 3, 7 on every tool call that names them (`resolveModuleRef`); trees already in the mirror are not fetched again |
 
@@ -77,15 +77,16 @@ backend.
 |---|---|
 | first tool call (or `syncAll` at start) | `git init --bare` if missing, steps 1-8 (one in-flight sync per repo) |
 | every `REPOPEEK_FETCH_INTERVAL_SEC` | steps 1-8 for every explicit module-mode entry and every mirror on disk that is still allowed; only changed trees and blobs are fetched |
-| failure (module refusal, GitHub error, truncated answer, id mismatch) | `Error: could not sync <repo> through the auth module (<reason>).`; refs are only moved after the root tree id matched, so the previous synced state keeps serving. Blobs already written stay, so the next sync resumes |
+| failure (module refusal, GitHub error, truncated non-blob answer, id mismatch) | `Error: could not sync <repo> through the auth module (<reason>).`; refs are only moved after the root tree id matched, so the previous synced state keeps serving. `RepoRegistry` records `{at, error, upstream}` (upstream = GitHub's head sha if step 2 ran); tools and list_repos show it as a stale warning until a sync succeeds. Blobs already written stay, so the next sync resumes |
+| GitHub 404 on `/<name>` (`RepoGone`) during `syncAll` | the mirror folder is deleted (a cache of a repo GitHub no longer serves to the item), so it leaves list_repos and the loop |
 | `list_repos` for `owner/*` | the item base `/repos/<owner>` has no endpoint that lists repositories (GitHub lists them under `/orgs/<org>/repos` or `/users/<user>/repos`), so module mode shows explicit `ALLOWED_REPOS` entries plus mirrors already synced; any `owner/name` matching the pattern can still be named |
 
 Module requirements: the item is a plain http item (`http_base` `https://api.github.com/repos/<owner>`, `http_auth`
 `bearer`, GET only, no `http_paths_relative`); the module refuses any path outside `/repos/<owner>/`. The owner in the
 path is written as in `REPOPEEK_MODULE_ITEMS`, so it must match the item base's case. The repo name (`.` / `..` refused) and
 an on-demand ref (letters, digits, `._+@-`, `/` between segments, no `..`) are checked before they become a path, so a
-request cannot leave `/repos/<owner>/<name>/`. A file larger than the module's answer cap (11 MiB) cannot be mirrored and
-fails the sync with the truncated reason.
+request cannot leave `/repos/<owner>/<name>/`. A file larger than the module's answer cap (11 MiB) is not mirrored; its
+tree still matches GitHub's id, and the tools name the file as too large to mirror.
 
 ### OAuth store
 
