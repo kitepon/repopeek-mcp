@@ -1,8 +1,11 @@
 # RepoPeek architecture
 
-RepoPeek is a read-only MCP server. It lets any MCP client (Gemini's custom-MCP client in particular) browse and
+RepoPeek is a read-only MCP server. It lets any MCP client (including `BellTeamMCP` via internal `POST /mcp` with static Bearer auth) browse and
 search GitHub repositories. Every read goes through `git` against a bare clone, a bare mirror built through an
 external auth module (module mode, optional), or an existing local repository; the working tree is never read. Every tool result is plain `type: "text"` content.
+
+### Contracted internal consumers
+- **`BellTeamMCP`** (`bellteam-mcp`): consumes `POST /mcp` (`list_repos`, `list_files`, `read_file`, `read_files`, `grep`) via static Bearer auth (`auth-mediation` item `http repopeek-mcp`). RepoPeek remains standalone and never exposes write tools or internals.
 
 ## Function diagram
 
