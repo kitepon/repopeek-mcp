@@ -18,6 +18,20 @@ const root = mkdtempSync(join(tmpdir(), 'repopeek-test-'));
 const work = join(root, 'work');
 const files: Record<string, string | Buffer> = {
   'README.md': '# Fixture\nhello needle\n',
+  'src/indented.ts': [
+    'function demo() {',
+    '  let x1 = 1;',
+    '    const match1 = "ctx-needle";',
+    '  let x2 = 2;',
+    '    const match2 = "ctx-needle";',
+    '  let x3 = 3;',
+    '  let x4 = 4;',
+    '  let x5 = 5;',
+    '  let x6 = 6;',
+    '    const match3 = "ctx-needle";',
+    '  return x6;',
+    '}',
+  ].join('\n') + '\n',
   'src/a.ts': 'export const a = "needle";\nconst b = 2;\n',
   'src/deep/b.ts': 'needle deep\n',
   'src/[id]/page.ts': 'needle bracket\n',
@@ -199,7 +213,7 @@ test('caps and truncation hints', async () => {
   assert.match(long.text, /\(line 1 cut\); next start_line=2\]$/);
   const list = await call('list_files', { repo: 'fix/repo' });
   assert.match(list.text, /entries=4\n/);
-  assert.match(list.text, /\[truncated: showing 4 of \d+ entries, shallowest first; pass path or max_depth to narrow\]$/);
+  assert.match(list.text, /\[truncated: showing 4 of \d+ entries, shallowest first; pass path, glob, or max_depth to narrow\]$/);
   assert.ok(!list.text.includes('src/deep/'), 'shallowest first');
   const depth = await call('list_files', { repo: 'fix/repo', path: 'src', max_depth: 1 });
   assert.ok(!depth.text.includes('src/deep/b.ts'));
@@ -234,6 +248,44 @@ test('grep: path as dir, path as file, glob, regex', async () => {
   assert.match(re.text, /hits=2\n/);
   const none = await call('grep', { repo: 'fix/repo', query: 'zzz-not-there' });
   assert.match(none.text, /hits=0\nNo matches\.$/);
+});
+
+test('A5: grep context merges windows, preserves indentation, and keeps context=0 byte-identical', async () => {
+  const { call } = await connect(LOCAL);
+  const plain = await call('grep', { repo: 'fix/repo', query: 'ctx-needle' });
+  const zero = await call('grep', { repo: 'fix/repo', query: 'ctx-needle', context: 0 });
+  assert.equal(zero.text, plain.text);
+
+  const ctx = await call('grep', { repo: 'fix/repo', query: 'ctx-needle', context: 1 });
+  assert.equal(ctx.isError, undefined);
+  assert.match(ctx.text, /=== src\/indented\.ts ===/);
+  // Lines 3 and 5 with context=1 merge into one contiguous window 2..6 with indentation preserved
+  assert.match(ctx.text, /2-   let x1 = 1;\n3:     const match1 = "ctx-needle";\n4-   let x2 = 2;\n5:     const match2 = "ctx-needle";\n6-   let x3 = 3;/);
+  // Line 10 is non-adjacent -> separated by --
+  assert.match(ctx.text, /\n--\n9-   let x6 = 6;\n10:     const match3 = "ctx-needle";\n11-   return x6;/);
+});
+
+test('B8: list_files glob filters before cap, read_files supports line ranges, and missing params error clearly', async () => {
+  const { call } = await connect({ ...LOCAL, REPOPEEK_LIST_MAX_ENTRIES: '2' });
+  const filtered = await call('list_files', { repo: 'fix/repo', glob: '*indented*' });
+  assert.equal(filtered.isError, undefined);
+  assert.match(filtered.text, /glob=\*indented\* entries=1\nsrc\/indented\.ts/);
+
+  const badGlob = await call('list_files', { repo: 'fix/repo', glob: ':(exclude)*.ts' });
+  assert.equal(badGlob.isError, true);
+  assert.match(badGlob.text, /pathspec magic/);
+
+  const ranged = await call('read_files', {
+    repo: 'fix/repo',
+    paths: ['README.md', { path: 'big.txt', start_line: 100, end_line: 102 }],
+  });
+  assert.equal(ranged.isError, undefined);
+  assert.equal(ranged.content.length, 2);
+  assert.match(ranged.content[1]!.text!, /big\.txt lines 100-102 of 2000\n100\tline 100\n101\tline 101\n102\tline 102$/);
+
+  const emptyRepo = await call('read_file', { repo: '', path: 'README.md' });
+  assert.equal(emptyRepo.isError, true);
+  assert.match(emptyRepo.text, /repo is required/);
 });
 
 test('github mode: bare clone on first use, fetch picks up new commits', async () => {

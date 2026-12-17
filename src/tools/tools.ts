@@ -2,7 +2,7 @@
  * The five read-only tools. Each returns plain text; expected failures throw ToolError with the user-facing text.
  */
 
-import { isSecretPath, type Config } from '../repo/config.js';
+import { globToRegExp, isSecretPath, type Config } from '../repo/config.js';
 import { checkPath, checkRef, GitError, runGit, spawnGit, ToolError } from '../repo/git.js';
 import type { RepoRegistry, RepoSource, SyncFailure } from '../repo/repos.js';
 
@@ -82,10 +82,19 @@ export async function listRepos(ctx: ToolContext): Promise<string> {
 
 export async function listFiles(
   ctx: ToolContext,
-  args: { repo: string; path?: string; ref?: string; max_depth?: number }
+  args: { repo: string; path?: string; ref?: string; max_depth?: number; glob?: string }
 ): Promise<string> {
   const path = checkPath(args.path);
   refuseSecret(ctx.cfg, path);
+  let glob = '';
+  let globRe: RegExp | undefined;
+  if (args.glob !== undefined && args.glob.trim() !== '') {
+    if (args.glob.trim().startsWith(':')) {
+      throw new ToolError(`Error: invalid glob "${args.glob}": pathspec magic (leading ":") is not allowed.`);
+    }
+    glob = checkPath(args.glob, 'glob');
+    globRe = globToRegExp(glob);
+  }
   const src = await ctx.registry.resolve(args.repo);
   const c = await resolveCommit(src, args.ref);
   const type = await objectType(src, c, path);
@@ -93,6 +102,7 @@ export async function listFiles(
   if (type !== 'tree') throw new ToolError(`Error: "${path}" is a file; use read_file.`);
   const out = await runGit([...src.git, 'ls-tree', '-r', '-t', '-l', '-z', path ? `${c.sha}:${path}` : c.sha]);
   const entries: { depth: number; text: string }[] = [];
+  const globHasSlash = glob.includes('/');
   for (const rec of out.toString('utf8').split('\0')) {
     const tab = rec.indexOf('\t');
     if (tab < 0) continue;
@@ -102,6 +112,11 @@ export async function listFiles(
     if (segs.some((s) => EXCLUDED_DIRS.has(s)) || isSecretPath(ctx.cfg.secretPatterns, rel)) continue;
     if (args.max_depth && segs.length > args.max_depth) continue;
     const full = path ? `${path}/${rel}` : rel;
+    if (globRe) {
+      if (kind === 'tree') continue;
+      const base = segs[segs.length - 1] ?? rel;
+      if (globHasSlash ? !(globRe.test(rel) || globRe.test(full)) : !globRe.test(base)) continue;
+    }
     const text =
       kind === 'tree' ? `${full}/` : kind === 'commit' ? `${full}  (submodule)`
       : /^\d+$/.test(size ?? '') ? `${full}  (${size} bytes)` : `${full}  (too large to mirror)`;
@@ -114,9 +129,9 @@ export async function listFiles(
     const keep = new Set(entries.map((e, i) => ({ e, i })).sort((a, b) => a.e.depth - b.e.depth || a.i - b.i).slice(0, cap).map((x) => x.i));
     shown = entries.filter((_, i) => keep.has(i));
   }
-  const lines = [`${c.header} path=${path || '/'} entries=${shown.length}`, ...shown.map((e) => e.text)];
+  const lines = [`${c.header} path=${path || '/'}${glob ? ` glob=${glob}` : ''} entries=${shown.length}`, ...shown.map((e) => e.text)];
   if (shown.length < entries.length) {
-    lines.push(`[truncated: showing ${shown.length} of ${entries.length} entries, shallowest first; pass path or max_depth to narrow]`);
+    lines.push(`[truncated: showing ${shown.length} of ${entries.length} entries, shallowest first; pass path, glob, or max_depth to narrow]`);
   }
   return lines.join('\n');
 }
@@ -186,10 +201,12 @@ export async function readFile(
   return renderFile(ctx, src, c, args.path, ctx.cfg.caps.readMaxChars, args);
 }
 
+export type ReadFileSpec = string | { path: string; start_line?: number; end_line?: number };
+
 /** One text block per path; per-file problems stay in that file's block. */
 export async function readFiles(
   ctx: ToolContext,
-  args: { repo: string; paths: string[]; ref?: string; max_total_chars?: number }
+  args: { repo: string; paths: ReadFileSpec[]; ref?: string; max_total_chars?: number }
 ): Promise<{ blocks: string[]; isError: boolean }> {
   const src = await ctx.registry.resolve(args.repo);
   const c = await resolveCommit(src, args.ref);
@@ -199,18 +216,19 @@ export async function readFiles(
   let failures = 0;
   const blocks: string[] = [];
   const skipped: string[] = [];
-  for (const path of args.paths) {
+  for (const raw of args.paths) {
+    const spec = typeof raw === 'string' ? { path: raw } : raw;
     if (remaining <= 0) {
-      skipped.push(path);
+      skipped.push(spec.path);
       continue;
     }
     let block: string;
     try {
-      block = await renderFile(ctx, src, c, path, Math.min(caps.readMaxChars, remaining));
+      block = await renderFile(ctx, src, c, spec.path, Math.min(caps.readMaxChars, remaining), spec);
     } catch (err) {
       if (!(err instanceof ToolError || err instanceof GitError)) throw err;
       failures++;
-      block = `${path}: ${err instanceof GitError ? `Error: ${err.message}` : err.message}`;
+      block = `${spec.path}: ${err instanceof GitError ? `Error: ${err.message}` : err.message}`;
     }
     remaining -= block.length;
     blocks.push(block);
@@ -221,12 +239,19 @@ export async function readFiles(
   return { blocks, isError: failures === args.paths.length };
 }
 
+const GREP_CONTEXT_MAX = 20;
+const GREP_CONTEXT_CHAR_CAP = 40_000;
+
 export async function grep(
   ctx: ToolContext,
-  args: { repo: string; query: string; path?: string; glob?: string; ref?: string; max_results?: number; regex?: boolean }
+  args: { repo: string; query: string; path?: string; glob?: string; ref?: string; max_results?: number; regex?: boolean; context?: number }
 ): Promise<string> {
   const path = checkPath(args.path);
   refuseSecret(ctx.cfg, path);
+  const ctxLines = args.context ?? 0;
+  if (!Number.isInteger(ctxLines) || ctxLines < 0 || ctxLines > GREP_CONTEXT_MAX) {
+    throw new ToolError(`Error: context must be an integer between 0 and ${GREP_CONTEXT_MAX}.`);
+  }
   let glob = '';
   if (args.glob !== undefined && args.glob.trim() !== '') {
     if (args.glob.trim().startsWith(':')) {
@@ -248,6 +273,7 @@ export async function grep(
   const caps = ctx.cfg.caps;
   const max = clamp(args.max_results, caps.grepMaxResults, caps.grepMaxResultsLimit);
   const hits: string[] = [];
+  const hitRefs: Array<{ file: string; lineNum: number }> = [];
   let more = false;
   const child = spawnGit([
     ...src.git, 'grep', '-n', '-I', '-z', '--no-color', args.regex ? '-E' : '-F', '-e', args.query, treeish, '--', ...pathspec,
@@ -269,9 +295,18 @@ export async function grep(
       child.kill();
       return;
     }
+    const lineNumStr = rec.slice(a + 1, b);
+    if (ctxLines > 0) {
+      const lineNum = Number.parseInt(lineNumStr, 10);
+      if (Number.isInteger(lineNum) && lineNum >= 1) {
+        hitRefs.push({ file, lineNum });
+        hits.push('');
+      }
+      return;
+    }
     let line = rec.slice(b + 1).trim();
     if (line.length > caps.grepLineMaxChars) line = `${line.slice(0, caps.grepLineMaxChars)}...`;
-    hits.push(`${file}:${rec.slice(a + 1, b)}: ${line}`);
+    hits.push(`${file}:${lineNumStr}: ${line}`);
   };
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk: string) => {
@@ -300,13 +335,80 @@ export async function grep(
     .filter((file) => !isSecretPath(ctx.cfg.secretPatterns, file));
 
   const where = [path && `path=${path}`, glob && `glob=${glob}`].filter(Boolean).join(' ');
-  const lines = [
-    `${c.header} grep "${args.query}" (${args.regex ? 'regex' : 'fixed'})${where ? ` ${where}` : ''} hits=${hits.length}`,
-    ...(hits.length ? hits : ['No matches.']),
-  ];
-  if (more) {
-    lines.push(`[stopped at max_results=${max}; narrow with path or glob, or raise max_results (hard max ${caps.grepMaxResultsLimit})]`);
+  const header = `${c.header} grep "${args.query}" (${args.regex ? 'regex' : 'fixed'})${where ? ` ${where}` : ''} hits=${hits.length}`;
+
+  if (ctxLines === 0 || hits.length === 0) {
+    const lines = [header, ...(hits.length ? hits : ['No matches.'])];
+    if (more) {
+      lines.push(`[stopped at max_results=${max}; narrow with path or glob, or raise max_results (hard max ${caps.grepMaxResultsLimit})]`);
+    }
+    if (unread.length) lines.push(`[not searched, too large to mirror: ${[...new Set(unread)].join(', ')}]`);
+    return lines.join('\n');
   }
-  if (unread.length) lines.push(`[not searched, too large to mirror: ${[...new Set(unread)].join(', ')}]`);
-  return lines.join('\n');
+
+  // Context mode (A5): read one blob per matched file, merge overlapping/adjacent windows, preserve indentation.
+  const byFile = new Map<string, number[]>();
+  for (const h of hitRefs) {
+    const arr = byFile.get(h.file);
+    if (arr) arr.push(h.lineNum);
+    else byFile.set(h.file, [h.lineNum]);
+  }
+  const out: string[] = [header];
+  let used = header.length;
+  let contextTruncated = false;
+
+  const pushLine = (line: string): boolean => {
+    if (used + line.length + 1 > GREP_CONTEXT_CHAR_CAP) {
+      contextTruncated = true;
+      return false;
+    }
+    out.push(line);
+    used += line.length + 1;
+    return true;
+  };
+
+  for (const [file, matchLines] of byFile) {
+    if (contextTruncated) break;
+    const data = await runGit([...src.git, 'cat-file', 'blob', `${c.sha}:${file}`]).catch(() => undefined);
+    if (!data) continue;
+    const rawText = data.toString('utf8');
+    const fileLines = rawText === '' ? [] : rawText.split('\n');
+    if (rawText.endsWith('\n')) fileLines.pop();
+    const total = fileLines.length;
+    if (!total) continue;
+
+    const matchSet = new Set(matchLines);
+    const windows = matchLines
+      .map((ln) => ({ start: Math.max(1, ln - ctxLines), end: Math.min(total, ln + ctxLines) }))
+      .sort((a, b) => a.start - b.start);
+    const merged: Array<{ start: number; end: number }> = [];
+    for (const w of windows) {
+      const prev = merged[merged.length - 1];
+      if (prev && w.start <= prev.end + 1) {
+        prev.end = Math.max(prev.end, w.end);
+      } else {
+        merged.push({ ...w });
+      }
+    }
+
+    if (!pushLine(`=== ${file} ===`)) break;
+    for (let wi = 0; wi < merged.length && !contextTruncated; wi++) {
+      if (wi > 0 && !pushLine('--')) break;
+      const w = merged[wi]!;
+      for (let n = w.start; n <= w.end; n++) {
+        const sep = matchSet.has(n) ? ':' : '-';
+        const raw = fileLines[n - 1]!.replace(/\r$/, '');
+        if (!pushLine(`${n}${sep} ${raw}`)) break;
+      }
+    }
+  }
+
+  if (contextTruncated) {
+    out.push(`[truncated at ${GREP_CONTEXT_CHAR_CAP} chars; narrow with path, glob, or smaller context]`);
+  }
+  if (more) {
+    out.push(`[stopped at max_results=${max}; narrow with path or glob, or raise max_results (hard max ${caps.grepMaxResultsLimit})]`);
+  }
+  if (unread.length) out.push(`[not searched, too large to mirror: ${[...new Set(unread)].join(', ')}]`);
+  return out.join('\n');
 }

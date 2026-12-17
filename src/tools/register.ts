@@ -25,9 +25,18 @@ async function run(fn: () => Promise<string | { blocks: string[]; isError: boole
   }
 }
 
-const repo = z.string().describe('Repository as owner/name (see list_repos)');
+const repo = z.string().min(1, 'repo is required (owner/name, see list_repos)').describe('Repository as owner/name (see list_repos)');
 const ref = z.string().optional().describe('Branch, tag or commit; default HEAD (the default branch)');
 const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+
+const readFileSpec = z.union([
+  z.string().min(1, 'file path must not be empty'),
+  z.object({
+    path: z.string().min(1, 'path is required (file path inside the repo)').describe('File path inside the repo'),
+    start_line: z.number().int().min(1).optional().describe('First line (1-based); default 1'),
+    end_line: z.number().int().min(1).optional().describe('Last line (inclusive); default end of file'),
+  }),
+]);
 
 export function registerTools(server: McpServer, ctx: ToolContext): void {
   const caps = ctx.cfg.caps;
@@ -39,10 +48,11 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool(
     'list_files',
     {
-      description: `List files and directories (recursive) at a path and ref. Directories end with "/". Vendor/build dirs and secret files are left out. Up to ${caps.listMaxEntries} entries, shallowest first.`,
+      description: `List files and directories (recursive) at a path and ref, with optional wildcard glob filtering. Directories end with "/". Vendor/build dirs and secret files are left out. Up to ${caps.listMaxEntries} entries, shallowest first.`,
       inputSchema: {
         repo,
         path: z.string().optional().describe('Directory inside the repo; default the root'),
+        glob: z.string().optional().describe('Optional wildcard pattern such as *.ts or *seat* applied before the entry cap'),
         ref,
         max_depth: z.number().int().min(1).optional().describe('Levels below path to include; default unlimited'),
       },
@@ -56,7 +66,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
       description: `Read one file with line numbers. Output is capped at ${caps.readMaxChars} chars; when truncated the last line says which start_line to read next. Binary files are reported, not shown.`,
       inputSchema: {
         repo,
-        path: z.string().describe('File path inside the repo'),
+        path: z.string().min(1, 'path is required (file path inside the repo)').describe('File path inside the repo'),
         ref,
         start_line: z.number().int().min(1).optional().describe('First line (1-based); default 1'),
         end_line: z.number().int().min(1).optional().describe('Last line (inclusive); default end of file'),
@@ -68,10 +78,10 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool(
     'read_files',
     {
-      description: `Read several files with line numbers, one text block per file. Total output capped at ${caps.readFilesMaxChars} chars by default (max_total_chars up to ${caps.readFilesMaxCharsLimit}).`,
+      description: `Read several files with line numbers, one text block per file (each entry may be a path string or {path, start_line?, end_line?}). Total output capped at ${caps.readFilesMaxChars} chars by default (max_total_chars up to ${caps.readFilesMaxCharsLimit}).`,
       inputSchema: {
         repo,
-        paths: z.array(z.string()).min(1).describe('File paths inside the repo'),
+        paths: z.array(readFileSpec).min(1, 'paths must contain at least one file path').describe('File paths or {path, start_line?, end_line?} entries inside the repo'),
         ref,
         max_total_chars: z.number().int().min(1).optional().describe('Total output cap'),
       },
@@ -82,15 +92,16 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool(
     'grep',
     {
-      description: `Search file contents (git grep). Fixed string by default; regex=true for extended regex. Returns path:line: text, up to ${caps.grepMaxResults} hits by default (max_results up to ${caps.grepMaxResultsLimit}).`,
+      description: `Search file contents. Fixed string by default; regex=true for extended regex. Optional context (0-20) includes surrounding lines with indentation preserved. Up to ${caps.grepMaxResults} hits by default (max_results up to ${caps.grepMaxResultsLimit}).`,
       inputSchema: {
         repo,
-        query: z.string().min(1).describe('Text to search for'),
+        query: z.string().min(1, 'query is required (text to search for)').describe('Text to search for'),
         path: z.string().optional().describe('Directory or file to search in; default the whole repo'),
         glob: z.string().optional().describe('File name pattern such as *.ts ("*" also matches "/")'),
         ref,
         max_results: z.number().int().min(1).optional().describe('Hit cap'),
         regex: z.boolean().optional().describe('Treat query as an extended regular expression'),
+        context: z.number().int().min(0).max(20).optional().describe('Lines of surrounding context (0-20) with indentation preserved'),
       },
       annotations: readOnly,
     },
