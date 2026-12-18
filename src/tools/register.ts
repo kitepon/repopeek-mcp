@@ -6,7 +6,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { GitError, ToolError } from '../repo/git.js';
-import { grep, listFiles, listRepos, readFile, readFiles, type ToolContext } from './tools.js';
+import { compareCommits, grep, listFiles, listRepos, readFile, readFiles, resolveRef, type ToolContext } from './tools.js';
 
 const text = (blocks: string[], isError = false): CallToolResult => ({
   content: blocks.map((t) => ({ type: 'text' as const, text: t })),
@@ -106,5 +106,33 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
       annotations: readOnly,
     },
     (args) => run(() => grep(ctx, args))
+  );
+  server.registerTool(
+    'resolve_ref',
+    {
+      description: 'Resolve a branch, tag, or commit reference to its exact 40-character commit SHA and committer timestamp (fetches fresh upstream state by default).',
+      inputSchema: {
+        repo,
+        ref,
+        fresh: z.boolean().optional().describe('Refresh from upstream before resolving (default true)'),
+      },
+      annotations: readOnly,
+    },
+    (args) => run(() => resolveRef(ctx, args))
+  );
+  server.registerTool(
+    'compare_commits',
+    {
+      description: 'Compare two commits, branches, or tags and return the changed file list with additions/deletions plus a capped unified diff (secret files excluded).',
+      inputSchema: {
+        repo,
+        base: z.string().min(1, 'base ref or commit SHA is required').describe('Base branch, tag, or commit SHA'),
+        head: z.string().min(1, 'head ref or commit SHA is required').describe('Head branch, tag, or commit SHA'),
+        path: z.string().optional().describe('Optional file or directory prefix to limit the comparison'),
+        max_chars: z.number().int().min(1).optional().describe('Maximum unified diff characters to return (default 40000, max 100000)'),
+      },
+      annotations: readOnly,
+    },
+    (args) => run(() => compareCommits(ctx, args))
   );
 }
