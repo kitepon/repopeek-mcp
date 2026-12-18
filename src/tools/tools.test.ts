@@ -343,3 +343,33 @@ test('SEC-250: compare_commits treats crafted filenames (* and non-ASCII) litera
   assert.match(cmp.text, /\+unicode content/);
   assert.ok(!cmp.text.includes('.env') && !cmp.text.includes('TOP_SECRET_LEAK'), 'crafted * filename must not pull .env into diff');
 });
+
+test('SEC-251: compare_commits excludes secret files under a directory that shares a kept file name (both directions)', async () => {
+  const { call } = await connect(LOCAL);
+  writeFileSync(join(work, 'sec251-cfg'), 'plain config file\n');
+  git(work, 'add', 'sec251-cfg');
+  git(work, 'commit', '-qm', 'add plain config file');
+
+  git(work, 'rm', '-q', 'sec251-cfg');
+  mkdirSync(join(work, 'sec251-cfg'), { recursive: true });
+  writeFileSync(join(work, 'sec251-cfg/.env'), 'DIR_SECRET_TOKEN=never-leak-this\n');
+  writeFileSync(join(work, 'sec251-cfg/app.txt'), 'app setting\n');
+  git(work, 'add', '-A');
+  git(work, 'commit', '-qm', 'replace sec251-cfg file with dir holding .env and app.txt');
+
+  // Forward: file -> directory holding .env
+  const fwd = await call('compare_commits', { repo: 'fix/repo', base: 'HEAD~1', head: 'HEAD' });
+  assert.equal(fwd.isError, undefined);
+  assert.match(fwd.text, /files=2 \(\+1\/-1\)/);
+  assert.match(fwd.text, /-plain config file/);
+  assert.match(fwd.text, /\+app setting/);
+  assert.ok(!fwd.text.includes('.env') && !fwd.text.includes('DIR_SECRET_TOKEN'), 'forward diff must exclude sec251-cfg/.env');
+
+  // Reverse: directory holding .env -> file
+  const rev = await call('compare_commits', { repo: 'fix/repo', base: 'HEAD', head: 'HEAD~1' });
+  assert.equal(rev.isError, undefined);
+  assert.match(rev.text, /files=2 \(\+1\/-1\)/);
+  assert.match(rev.text, /\+plain config file/);
+  assert.match(rev.text, /-app setting/);
+  assert.ok(!rev.text.includes('.env') && !rev.text.includes('DIR_SECRET_TOKEN'), 'reverse diff must exclude sec251-cfg/.env');
+});

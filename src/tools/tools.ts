@@ -473,12 +473,14 @@ export async function compareCommits(
   const headCommit = await resolveCommit(src, args.head);
   const pathspec = path ? ['--', path] : [];
 
-  // SEC-250: read NUL-separated unquoted paths (-z) and pass all pathspecs literally (--literal-pathspecs)
-  // so crafted filenames (*, ?, leading :) cannot widen the diff past the secret-file filter and non-ASCII names stay intact.
+  // SEC-250 / SEC-251: read NUL-separated unquoted paths (-z), pass kept names with :(literal) and
+  // explicitly exclude every dropped secret-pattern path with :(exclude,literal) so neither crafted
+  // filenames (*, ?, leading :) nor file-to-directory transitions (config -> config/.env) can leak secrets.
   const numstatRaw = (
     await runGit([...src.git, '--literal-pathspecs', 'diff', '--numstat', '-z', '--no-renames', baseCommit.sha, headCommit.sha, ...pathspec])
   ).toString('utf8');
   const files: Array<{ file: string; added: string; deleted: string }> = [];
+  const excluded: string[] = [];
   let totalAdded = 0;
   let totalDeleted = 0;
   for (const entry of numstatRaw.split('\0')) {
@@ -489,7 +491,11 @@ export async function compareCommits(
     const added = entry.slice(0, tab1);
     const deleted = entry.slice(tab1 + 1, tab2);
     const file = entry.slice(tab2 + 1);
-    if (!file || isSecretPath(ctx.cfg.secretPatterns, file)) continue;
+    if (!file) continue;
+    if (isSecretPath(ctx.cfg.secretPatterns, file)) {
+      excluded.push(file);
+      continue;
+    }
     files.push({ file, added, deleted });
     if (/^\d+$/.test(added)) totalAdded += Number(added);
     if (/^\d+$/.test(deleted)) totalDeleted += Number(deleted);
@@ -509,7 +515,6 @@ export async function compareCommits(
   const diffRaw = (
     await runGit([
       ...src.git,
-      '--literal-pathspecs',
       'diff',
       '--no-color',
       '--no-renames',
@@ -517,7 +522,8 @@ export async function compareCommits(
       baseCommit.sha,
       headCommit.sha,
       '--',
-      ...files.map((f) => f.file),
+      ...files.map((f) => `:(literal)${f.file}`),
+      ...excluded.map((f) => `:(exclude,literal)${f}`),
     ])
   ).toString('utf8');
   if (diffRaw.length > cap) {
