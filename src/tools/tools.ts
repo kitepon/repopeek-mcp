@@ -1,10 +1,12 @@
 /**
- * The five read-only tools. Each returns plain text; expected failures throw ToolError with the user-facing text.
+ * The read-only tools. Each returns plain text except read_image (one image plus its text line); expected failures throw
+ * ToolError with the user-facing text.
  */
 
 import { globToRegExp, isSecretPath, type Config } from '../repo/config.js';
 import { checkPath, checkRef, GitError, runGit, spawnGit, ToolError } from '../repo/git.js';
 import type { RepoRegistry, RepoSource, SyncFailure } from '../repo/repos.js';
+import { rasterInfo, rasterizeSvg } from './image.js';
 
 export type ToolContext = { cfg: Config; registry: RepoRegistry };
 
@@ -143,16 +145,8 @@ export async function listFiles(
   return lines.join('\n');
 }
 
-async function renderFile(
-  ctx: ToolContext,
-  src: RepoSource,
-  c: Commit,
-  rawPath: string,
-  cap: number,
-  range: { start_line?: number; end_line?: number } = {}
-): Promise<string> {
-  const path = checkPath(rawPath);
-  refuseSecret(ctx.cfg, path);
+/** The bytes of a file at a commit (secret check is the caller's); module mode fetches a blob the mirror lacks. */
+async function readBlob(src: RepoSource, c: Commit, path: string): Promise<Buffer> {
   let type = await objectType(src, c, path);
   if (!type) throw notFound(path, c);
   if (type === 'tree') throw new ToolError(`Error: "${path || '/'}" is a directory; use list_files.`);
@@ -164,7 +158,20 @@ async function renderFile(
   }
   if (type === 'missing') throw tooLarge(path, c);
   if (type !== 'blob') throw notFound(path, c);
-  const data = await runGit([...src.git, 'cat-file', 'blob', `${c.sha}:${path}`]);
+  return runGit([...src.git, 'cat-file', 'blob', `${c.sha}:${path}`]);
+}
+
+async function renderFile(
+  ctx: ToolContext,
+  src: RepoSource,
+  c: Commit,
+  rawPath: string,
+  cap: number,
+  range: { start_line?: number; end_line?: number } = {}
+): Promise<string> {
+  const path = checkPath(rawPath);
+  refuseSecret(ctx.cfg, path);
+  const data = await readBlob(src, c, path);
   if (data.subarray(0, 8000).includes(0)) {
     return `${c.header} ${path}\n[binary file, ${data.length} bytes; content not shown]`;
   }
@@ -532,4 +539,130 @@ export async function compareCommits(
     lines.push('', diffRaw.trimEnd());
   }
   return lines.join('\n');
+}
+
+const SHA40 = /^[0-9a-f]{40}$/;
+const API_PAGE = 100;
+const API_MAX_PAGES = 10;
+
+/** GET a GitHub REST path under the repository; 200 JSON or a ToolError naming the status. */
+async function apiJson(src: RepoSource, path: string): Promise<unknown> {
+  if (!src.api) {
+    throw new ToolError(`Error: ${src.name} is a local source with no GitHub API; pull request and check metadata need a github or module source.`);
+  }
+  const res = await src.api(path);
+  const where = `${src.name} ${path.split('?')[0]}`;
+  if (res.status === 404) throw new ToolError(`Error: GitHub answered 404 for ${where} (unknown repository or commit, or not visible to the credential).`);
+  if (res.status !== 200) throw new ToolError(`Error: GitHub answered HTTP ${res.status} for ${where}.`);
+  try {
+    return JSON.parse(res.body.toString('utf8'));
+  } catch {
+    throw new ToolError(`Error: GitHub returned unreadable JSON for ${where}.`);
+  }
+}
+
+type GhPull = { number?: number; title?: string; draft?: boolean; user?: { login?: string }; head?: { ref?: string; sha?: string }; base?: { ref?: string }; updated_at?: string };
+
+/** W2-4: open pull requests (intake checks that none are open). */
+export async function listOpenPulls(ctx: ToolContext, args: { repo: string }): Promise<string> {
+  const src = await ctx.registry.resolve(args.repo);
+  const pulls: GhPull[] = [];
+  let more = false;
+  for (let page = 1; page <= API_MAX_PAGES; page++) {
+    const batch = await apiJson(src, `/pulls?state=open&per_page=${API_PAGE}&page=${page}`);
+    if (!Array.isArray(batch)) throw new ToolError(`Error: GitHub returned an unexpected pull request list for ${src.name}.`);
+    pulls.push(...(batch as GhPull[]));
+    if (batch.length < API_PAGE) break;
+    more = page === API_MAX_PAGES;
+  }
+  const lines = [`${src.name} open pull requests: ${pulls.length}${more ? '+' : ''}`];
+  for (const p of pulls) {
+    lines.push(
+      `#${p.number} ${p.draft ? '[draft] ' : ''}${p.title ?? ''}  ${p.head?.ref ?? '?'} -> ${p.base?.ref ?? '?'}  head=${p.head?.sha ?? '?'}  by ${p.user?.login ?? '?'}  updated ${p.updated_at ?? '?'}`
+    );
+  }
+  if (more) lines.push(`[more than ${pulls.length} open pull requests; only the first ${pulls.length} are listed]`);
+  return lines.join('\n');
+}
+
+type GhRun = { name?: string; status?: string; conclusion?: string | null; app?: { slug?: string }; completed_at?: string | null };
+type GhStatus = { context?: string; state?: string; description?: string | null };
+
+const FAILED_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale']);
+
+/** green: every check run completed without a failing conclusion and every status succeeded; none: nothing reported. */
+export function checksVerdict(runs: GhRun[], statuses: GhStatus[]): 'green' | 'failing' | 'pending' | 'none' {
+  if (!runs.length && !statuses.length) return 'none';
+  if (runs.some((r) => FAILED_CONCLUSIONS.has(r.conclusion ?? '')) || statuses.some((s) => s.state === 'failure' || s.state === 'error')) return 'failing';
+  if (runs.some((r) => r.status !== 'completed') || statuses.some((s) => s.state !== 'success')) return 'pending';
+  return 'green';
+}
+
+/** W2-4: CI state of one exact commit (check runs plus legacy commit statuses). */
+export async function getCommitChecks(ctx: ToolContext, args: { repo: string; sha: string }): Promise<string> {
+  const sha = args.sha.trim().toLowerCase();
+  if (!SHA40.test(sha)) throw new ToolError('Error: sha must be a full 40-character commit SHA (resolve_ref returns one).');
+  const src = await ctx.registry.resolve(args.repo);
+  const runs: GhRun[] = [];
+  let total = 0;
+  for (let page = 1; page <= API_MAX_PAGES; page++) {
+    const body = (await apiJson(src, `/commits/${sha}/check-runs?per_page=${API_PAGE}&page=${page}`)) as { total_count?: number; check_runs?: GhRun[] };
+    if (!Array.isArray(body?.check_runs)) throw new ToolError(`Error: GitHub returned an unexpected check run list for ${src.name}.`);
+    total = body.total_count ?? runs.length + body.check_runs.length;
+    runs.push(...body.check_runs);
+    if (body.check_runs.length < API_PAGE || runs.length >= total) break;
+  }
+  const combined = (await apiJson(src, `/commits/${sha}/status?per_page=${API_PAGE}`)) as { statuses?: GhStatus[] };
+  const statuses = Array.isArray(combined?.statuses) ? combined.statuses : [];
+  const lines = [
+    `${src.name} checks for ${sha}`,
+    `verdict: ${checksVerdict(runs, statuses)} (check_runs=${runs.length}${total > runs.length ? ` of ${total}` : ''}, statuses=${statuses.length})`,
+  ];
+  if (runs.length) {
+    lines.push('check_runs:');
+    for (const r of runs) {
+      lines.push(`- ${r.name ?? '?'}  ${r.status ?? '?'}/${r.conclusion ?? '-'}  app=${r.app?.slug ?? '?'}  completed_at=${r.completed_at ?? '-'}`);
+    }
+  }
+  if (statuses.length) {
+    lines.push('statuses:');
+    for (const s of statuses) lines.push(`- ${s.context ?? '?'}  ${s.state ?? '?'}${s.description ? `  ${s.description}` : ''}`);
+  }
+  if (total > runs.length) lines.push(`[only the first ${runs.length} of ${total} check runs are listed; the verdict covers those]`);
+  return lines.join('\n');
+}
+
+const IMAGE_MAX_SIDE = 2048;
+
+export type ImageResult = { data: string; mimeType: string; text: string };
+
+/** W2-1: one PNG, JPEG, WebP or SVG file as an image (SVG rendered to PNG) with natural size and bytes. */
+export async function readImage(ctx: ToolContext, args: { repo: string; path: string; ref?: string }): Promise<ImageResult> {
+  const path = checkPath(args.path);
+  if (!path) throw new ToolError('Error: path is required (image file inside the repo).');
+  refuseSecret(ctx.cfg, path);
+  const src = await ctx.registry.resolve(args.repo);
+  const c = await resolveCommit(src, args.ref);
+  const data = await readBlob(src, c, path);
+  const max = ctx.cfg.caps.imageMaxBytes;
+  if (data.length > max) throw new ToolError(`Error: "${path}" is ${data.length} bytes, over the image cap of ${max} bytes.`);
+  const info = rasterInfo(data);
+  if (info) {
+    return { data: data.toString('base64'), mimeType: info.mime, text: `${c.header} ${path} ${info.mime} ${info.width}x${info.height} ${data.length} bytes` };
+  }
+  if (/\.svg$/i.test(path)) {
+    let r: Awaited<ReturnType<typeof rasterizeSvg>>;
+    try {
+      r = await rasterizeSvg(data, IMAGE_MAX_SIDE);
+    } catch (err) {
+      throw new ToolError(`Error: "${path}" is not a renderable SVG (${err instanceof Error ? err.message : String(err)}).`);
+    }
+    if (r.png.length > max) throw new ToolError(`Error: the PNG rendering of "${path}" is ${r.png.length} bytes, over the image cap of ${max} bytes.`);
+    return {
+      data: r.png.toString('base64'),
+      mimeType: 'image/png',
+      text: `${c.header} ${path} image/svg+xml ${r.width}x${r.height} ${data.length} bytes; rendered as image/png ${r.renderedWidth}x${r.renderedHeight} ${r.png.length} bytes`,
+    };
+  }
+  throw new ToolError(`Error: "${path}" is not a PNG, JPEG, WebP or SVG image.`);
 }

@@ -53,6 +53,19 @@ async function get(r: ModuleRepo, path: string, accept = JSON_ACCEPT): Promise<M
   }
 }
 
+/** GET a GitHub REST path under the repository through the auth module (pull request and check metadata). */
+export async function moduleApiGet(r: ModuleRepo, path: string): Promise<ModuleResponse> {
+  if (!r.socket) throw new ToolError(`Error: REPOPEEK_AUTH_SOCKET is not set, so ${r.label} has no GitHub API route.`);
+  let res: ModuleResponse;
+  try {
+    res = await moduleGet(r.socket, r.item, apiPath(r, path), JSON_ACCEPT);
+  } catch (err) {
+    throw new ToolError(`Error: GitHub API request for ${r.label} failed through the auth module (${err instanceof Error ? err.message : String(err)}).`);
+  }
+  if (res.truncated) throw new ToolError(`Error: the GitHub API answer for ${r.label} was truncated by the auth module.`);
+  return res;
+}
+
 /** The body of a 200 answer; a truncated answer or any other status is a sync failure. */
 function check(r: ModuleRepo, path: string, res: ModuleResponse): Buffer {
   if (res.truncated) throw fail(r, `answer to ${apiPath(r, path)} was truncated`);

@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { matchesAllowlist, REPO_NAME, type Config } from './config.js';
 import { githubCredentialEnv, runGit, ToolError } from './git.js';
-import { commitTimestamp, fetchMissingBlob, mirroredCommit, RepoGone, resolveModuleRef, syncDefaultBranch, type ModuleRepo } from './module-sync.js';
+import { commitTimestamp, fetchMissingBlob, mirroredCommit, moduleApiGet, RepoGone, resolveModuleRef, syncDefaultBranch, type ModuleRepo } from './module-sync.js';
 
 export type SourceMode = 'local' | 'github' | 'module';
 
@@ -28,7 +28,26 @@ export type RepoSource = {
   commitDate?: (ghSha: string) => Promise<string | undefined>;
   /** Module mode: the last default-branch sync failed, so the mirror may be behind GitHub. */
   stale?: SyncFailure;
+  /** Module/github mode: GET a GitHub REST path under /repos/<owner>/<name> (e.g. "/pulls?state=open"). Absent for local mode. */
+  api?: (path: string) => Promise<{ status: number; body: Buffer }>;
 };
+
+const API_TIMEOUT_MS = 30_000;
+
+/** Github mode REST GET; GITHUB_TOKEN (the same credential seam as clone/fetch) goes only in the Authorization header. */
+async function githubApiGet(base: string, name: string, path: string): Promise<{ status: number; body: Buffer }> {
+  const token = process.env.GITHUB_TOKEN;
+  try {
+    const res = await fetch(`${base}/repos/${name}${path}`, {
+      headers: { accept: 'application/vnd.github+json', 'user-agent': 'repopeek-mcp', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      redirect: 'error',
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    });
+    return { status: res.status, body: Buffer.from(await res.arrayBuffer()) };
+  } catch (err) {
+    throw new ToolError(`Error: GitHub API request for ${name} failed (${err instanceof Error ? err.message : String(err)}).`);
+  }
+}
 
 /** When the last sync failed, why, and GitHub's head sha if the sync got that far. */
 export type SyncFailure = { at: string; error: string; upstream?: string };
@@ -42,13 +61,15 @@ export class RepoRegistry {
   private readonly syncs = new Map<string, Promise<void>>();
   private readonly failures = new Map<string, SyncFailure>();
   private readonly cloneUrl: (name: string) => string;
+  private readonly apiBase: string;
 
   constructor(
     private readonly cfg: Config,
-    /** Tests only: where github mode clones from. */
-    opts: { cloneUrl?: (name: string) => string } = {}
+    /** Tests only: where github mode clones from and sends REST calls. */
+    opts: { cloneUrl?: (name: string) => string; apiBase?: string } = {}
   ) {
     this.cloneUrl = opts.cloneUrl ?? ((name) => `https://github.com/${name}.git`);
+    this.apiBase = opts.apiBase ?? 'https://api.github.com';
   }
 
   async resolve(name: string): Promise<RepoSource> {
@@ -83,6 +104,7 @@ export class RepoRegistry {
         fetchMissingBlob: (sha) => fetchMissingBlob(repo, sha),
         commitDate: (ghSha) => commitTimestamp(repo, ghSha),
         stale: this.failures.get(canonical.toLowerCase()),
+        api: (path) => moduleApiGet(repo, path),
       };
     }
     await this.ensureClone(canonical, dir);
@@ -90,6 +112,7 @@ export class RepoRegistry {
       name: canonical,
       mode: 'github',
       git: ['-C', dir],
+      api: (path) => githubApiGet(this.apiBase, canonical, path),
       refresh: async () => {
         await runGit(
           ['-C', dir, 'fetch', '--quiet', '--prune', 'origin', '+refs/heads/*:refs/heads/*', '+refs/tags/*:refs/tags/*'],

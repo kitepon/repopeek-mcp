@@ -1,7 +1,8 @@
 # RepoPeek tool contract
 
-Five read-only tools. Every result, including errors, is one or more `{"type": "text"}` content blocks; errors set
-`isError: true`. No result ever contains a resource, embedded resource or image block.
+Ten read-only tools. Every result, including errors, is one or more `{"type": "text"}` content blocks; errors set
+`isError: true`. The one exception is a successful `read_image`: one text block followed by one `{"type": "image"}`
+block. No result ever contains a resource or embedded resource.
 
 Common arguments:
 
@@ -130,3 +131,53 @@ No hits: header plus `No matches.` More hits than the cap:
 | bad line range | `Error: start_line <n> is past the end of the file (<total> lines).` / `Error: end_line must be >= start_line.` |
 | invalid arguments | the MCP SDK's `Input validation error: ...` text |
 | anything else | `Error: git failed (<first stderr line>).` |
+
+## list_open_pulls(repo)
+
+GitHub REST `GET /repos/<owner>/<name>/pulls?state=open&per_page=100&page=N` (up to 10 pages) through the repo's
+credential route (module mode: the auth module item; github mode: `GITHUB_TOKEN`). A local-mode repo is refused:
+`Error: <repo> is a local source with no GitHub API; ...`.
+
+```
+kitepon/app open pull requests: 1
+#7 Fix it  feat -> main  head=<40-hex sha>  by quolu  updated 2026-12-18T00:00:00Z
+```
+
+`open pull requests: 0` with no further lines when none are open. Over 1000: the count ends with `+` and a last line says only
+the first 1000 are listed.
+
+## get_commit_checks(repo, sha)
+
+`sha` must be a full 40-character commit SHA (case-insensitive; `resolve_ref` returns one); refs are refused. Reads
+`/commits/<sha>/check-runs` (up to 10 pages of 100) and the combined `/commits/<sha>/status`.
+
+```
+kitepon/app checks for <sha>
+verdict: green (check_runs=2, statuses=0)
+check_runs:
+- test  completed/success  app=github-actions  completed_at=2026-12-18T00:01:00Z
+statuses:
+- ci/legacy  success  All good
+```
+
+`verdict`: `failing` if any check run concluded `failure`, `timed_out`, `cancelled`, `action_required`,
+`startup_failure` or `stale`, or any status is `failure`/`error`; else `pending` if any run is not `completed` or any status
+is not `success`; `none` when nothing is reported; otherwise `green`. GitHub 404 (unknown commit or repo):
+`Error: GitHub answered 404 for ...`.
+
+## read_image(repo, path, ref?)
+
+Reads one file like read_file (same path, secret and module-mode checks) and returns it as an image:
+
+```
+[{"type": "text", "text": "kitepon/app@main (1a2b3c4) assets/icon.png image/png 48x32 1234 bytes"},
+ {"type": "image", "data": "<base64>", "mimeType": "image/png"}]
+```
+
+- PNG, JPEG and WebP are recognised by their header bytes and returned as stored; the text gives the natural
+  `width x height` and byte size.
+- `*.svg` is rendered to PNG (WebAssembly renderer: no filesystem, no network, no fonts, so `<text>` is not drawn and
+  `<image href>` to a local path or URL is never loaded). The longer side is capped at 2048 px. Text:
+  `... icon.svg image/svg+xml 48x32 210 bytes; rendered as image/png 48x32 301 bytes`.
+- Refused: any other format (`not a PNG, JPEG, WebP or SVG image`), an SVG that does not parse (`not a renderable SVG`), a
+  file or rendering over `REPOPEEK_IMAGE_MAX_BYTES` (4 MiB, the per-image cap of BellTeam `show_image`).

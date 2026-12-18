@@ -2,7 +2,7 @@
   "title": "Read-Only MCP Tools",
   "owner": "Sin",
   "botId": "bot-998a25a4",
-  "scope": "Read-only MCP tool registration and plain-text formatting (list_repos, list_files, read_file, search_code, git_log).",
+  "scope": "Read-only MCP tool registration and formatting (list_repos, list_files, read_file, read_files, grep, resolve_ref, compare_commits, list_open_pulls, get_commit_checks, read_image).",
   "external": false,
   "provides": [
     "mcp-tool-registration"
