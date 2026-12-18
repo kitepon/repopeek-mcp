@@ -473,18 +473,26 @@ export async function compareCommits(
   const headCommit = await resolveCommit(src, args.head);
   const pathspec = path ? ['--', path] : [];
 
-  const numstatRaw = (await runGit([...src.git, 'diff', '--numstat', '--no-renames', baseCommit.sha, headCommit.sha, ...pathspec])).toString('utf8');
+  // SEC-250: read NUL-separated unquoted paths (-z) and pass all pathspecs literally (--literal-pathspecs)
+  // so crafted filenames (*, ?, leading :) cannot widen the diff past the secret-file filter and non-ASCII names stay intact.
+  const numstatRaw = (
+    await runGit([...src.git, '--literal-pathspecs', 'diff', '--numstat', '-z', '--no-renames', baseCommit.sha, headCommit.sha, ...pathspec])
+  ).toString('utf8');
   const files: Array<{ file: string; added: string; deleted: string }> = [];
   let totalAdded = 0;
   let totalDeleted = 0;
-  for (const line of numstatRaw.split('\n')) {
-    if (!line) continue;
-    const [added, deleted, ...rest] = line.split('\t');
-    const file = rest.join('\t');
+  for (const entry of numstatRaw.split('\0')) {
+    if (!entry) continue;
+    const tab1 = entry.indexOf('\t');
+    const tab2 = tab1 === -1 ? -1 : entry.indexOf('\t', tab1 + 1);
+    if (tab1 === -1 || tab2 === -1) continue;
+    const added = entry.slice(0, tab1);
+    const deleted = entry.slice(tab1 + 1, tab2);
+    const file = entry.slice(tab2 + 1);
     if (!file || isSecretPath(ctx.cfg.secretPatterns, file)) continue;
-    files.push({ file, added: added ?? '0', deleted: deleted ?? '0' });
-    if (/^\d+$/.test(added ?? '')) totalAdded += Number(added);
-    if (/^\d+$/.test(deleted ?? '')) totalDeleted += Number(deleted);
+    files.push({ file, added, deleted });
+    if (/^\d+$/.test(added)) totalAdded += Number(added);
+    if (/^\d+$/.test(deleted)) totalDeleted += Number(deleted);
   }
 
   const lines = [
@@ -499,7 +507,18 @@ export async function compareCommits(
 
   const cap = clamp(args.max_chars, COMPARE_DEFAULT_MAX_CHARS, COMPARE_HARD_MAX_CHARS);
   const diffRaw = (
-    await runGit([...src.git, 'diff', '--no-color', '--no-renames', '-U3', baseCommit.sha, headCommit.sha, '--', ...files.map((f) => f.file)])
+    await runGit([
+      ...src.git,
+      '--literal-pathspecs',
+      'diff',
+      '--no-color',
+      '--no-renames',
+      '-U3',
+      baseCommit.sha,
+      headCommit.sha,
+      '--',
+      ...files.map((f) => f.file),
+    ])
   ).toString('utf8');
   if (diffRaw.length > cap) {
     lines.push('', diffRaw.slice(0, cap), `[truncated diff at ${cap} chars of ${diffRaw.length} total; pass path or higher max_chars up to ${COMPARE_HARD_MAX_CHARS}]`);

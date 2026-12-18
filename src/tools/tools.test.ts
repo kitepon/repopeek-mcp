@@ -325,3 +325,21 @@ test('W1-5: resolve_ref returns exact 40-char SHA + timestamp and compare_commit
   const capped = await call('compare_commits', { repo: 'fix/repo', base: 'HEAD~1', head: 'HEAD', max_chars: 40 });
   assert.match(capped.text, /\[truncated diff at 40 chars/);
 });
+
+test('SEC-250: compare_commits treats crafted filenames (* and non-ASCII) literally so secret files are never widened into diff', async () => {
+  const { call } = await connect(LOCAL);
+  writeFileSync(join(work, '.env'), 'TOP_SECRET_LEAK=must-never-appear\n');
+  writeFileSync(join(work, '*'), 'literal star file\n');
+  writeFileSync(join(work, '日本語.txt'), 'unicode content\n');
+  git(work, 'add', '.env', '*', '日本語.txt');
+  git(work, 'commit', '-qm', 'add star, unicode, and secret');
+
+  const cmp = await call('compare_commits', { repo: 'fix/repo', base: 'HEAD~1', head: 'HEAD' });
+  assert.equal(cmp.isError, undefined);
+  assert.match(cmp.text, /files=2 \(\+2\/-0\)/);
+  assert.match(cmp.text, /\+1\/-0 \*/);
+  assert.match(cmp.text, /\+1\/-0 日本語\.txt/);
+  assert.match(cmp.text, /\+literal star file/);
+  assert.match(cmp.text, /\+unicode content/);
+  assert.ok(!cmp.text.includes('.env') && !cmp.text.includes('TOP_SECRET_LEAK'), 'crafted * filename must not pull .env into diff');
+});
