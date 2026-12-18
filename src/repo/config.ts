@@ -97,7 +97,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       grepMaxResults: Math.min(int(env, 'REPOPEEK_GREP_MAX_RESULTS', 50), grepMaxResultsLimit),
       grepMaxResultsLimit,
       grepLineMaxChars: int(env, 'REPOPEEK_GREP_LINE_MAX_CHARS', 300),
-      imageMaxBytes: int(env, 'REPOPEEK_IMAGE_MAX_BYTES', 5 * 1024 * 1024),
+      imageMaxBytes: int(env, 'REPOPEEK_IMAGE_MAX_BYTES', 4 * 1024 * 1024),
     },
   };
 }

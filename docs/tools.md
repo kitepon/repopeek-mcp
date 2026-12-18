@@ -180,4 +180,4 @@ Reads one file like read_file (same path, secret and module-mode checks) and ret
   `<image href>` to a local path or URL is never loaded). The longer side is capped at 2048 px. Text:
   `... icon.svg image/svg+xml 48x32 210 bytes; rendered as image/png 48x32 301 bytes`.
 - Refused: any other format (`not a PNG, JPEG, WebP or SVG image`), an SVG that does not parse (`not a renderable SVG`), a
-  file or rendering over `REPOPEEK_IMAGE_MAX_BYTES` (5 MiB).
+  file or rendering over `REPOPEEK_IMAGE_MAX_BYTES` (4 MiB, the per-image cap of BellTeam `show_image`).

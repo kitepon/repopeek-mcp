@@ -172,7 +172,7 @@ loopback and at the public URL).
 | `REPOPEEK_GREP_MAX_RESULTS` | `50` | grep default hit cap |
 | `REPOPEEK_GREP_MAX_RESULTS_LIMIT` | `500` | hard max for the `max_results` argument |
 | `REPOPEEK_GREP_LINE_MAX_CHARS` | `300` | grep line trim |
-| `REPOPEEK_IMAGE_MAX_BYTES` | `5242880` | read_image cap on the stored file and on the PNG rendering of an SVG |
+| `REPOPEEK_IMAGE_MAX_BYTES` | `4194304` | read_image cap on the stored file and on the PNG rendering of an SVG |
 | `REPOPEEK_TOKEN_SHA256` | required | SHA-256 hex of the shared Bearer token |
 | `REPOPEEK_PUBLIC_URL` | `http://localhost:<PORT>` | public origin advertised in OAuth metadata |
 | `REPOPEEK_ACCESS_TEAM_DOMAIN`, `REPOPEEK_ACCESS_AUD`, `REPOPEEK_ACCESS_EMAILS` | unset | Cloudflare Access gate on `/authorize` (first two together; emails optional allow-list) |
