@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { matchesAllowlist, REPO_NAME, type Config } from './config.js';
 import { githubCredentialEnv, runGit, ToolError } from './git.js';
-import { mirroredCommit, RepoGone, resolveModuleRef, syncDefaultBranch, type ModuleRepo } from './module-sync.js';
+import { commitTimestamp, fetchMissingBlob, mirroredCommit, RepoGone, resolveModuleRef, syncDefaultBranch, type ModuleRepo } from './module-sync.js';
 
 export type SourceMode = 'local' | 'github' | 'module';
 
@@ -20,6 +20,12 @@ export type RepoSource = {
   resolveRef?: (ref: string) => Promise<string | undefined>;
   /** Module mode: the GitHub commit a local snapshot mirrors. */
   mirrorOf?: (sha: string) => Promise<string | undefined>;
+  /** Module/github mode: refresh default branch from upstream before reading. */
+  refresh?: () => Promise<void>;
+  /** Module mode: fetch a blob that was previously absent from an already-mirrored tree. */
+  fetchMissingBlob?: (sha: string) => Promise<boolean>;
+  /** Module mode: read committer ISO-8601 timestamp for a GitHub commit SHA. */
+  commitDate?: (ghSha: string) => Promise<string | undefined>;
   /** Module mode: the last default-branch sync failed, so the mirror may be behind GitHub. */
   stale?: SyncFailure;
 };
@@ -73,11 +79,24 @@ export class RepoRegistry {
         git: repo.git,
         resolveRef: (ref) => resolveModuleRef(repo, ref),
         mirrorOf: (sha) => mirroredCommit(repo.git, sha),
+        refresh: () => this.syncModule(canonical),
+        fetchMissingBlob: (sha) => fetchMissingBlob(repo, sha),
+        commitDate: (ghSha) => commitTimestamp(repo, ghSha),
         stale: this.failures.get(canonical.toLowerCase()),
       };
     }
     await this.ensureClone(canonical, dir);
-    return { name: canonical, mode: 'github', git: ['-C', dir] };
+    return {
+      name: canonical,
+      mode: 'github',
+      git: ['-C', dir],
+      refresh: async () => {
+        await runGit(
+          ['-C', dir, 'fetch', '--quiet', '--prune', 'origin', '+refs/heads/*:refs/heads/*', '+refs/tags/*:refs/tags/*'],
+          { env: githubCredentialEnv(), timeoutMs: CLONE_TIMEOUT_MS }
+        );
+      },
+    };
   }
 
   /** Syncs one module-mode repo's default branch (one in flight per repo); throws the ToolError text on failure. */

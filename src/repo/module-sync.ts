@@ -4,7 +4,7 @@
  * id; only the commit is a local, deterministic snapshot. Refs move only after the root tree id matched.
  */
 
-import { moduleGet, type ModuleResponse } from '../utils/auth-module.js';
+import { moduleGet, moduleGetStream, type ModuleResponse } from '../utils/auth-module.js';
 import { runGit, ToolError } from './git.js';
 
 export type ModuleRepo = {
@@ -152,19 +152,37 @@ async function readTrees(r: ModuleRepo, root: string): Promise<Map<string, Entry
   return trees;
 }
 
+async function fetchSingleBlob(r: ModuleRepo, sha: string): Promise<boolean> {
+  const path = `/git/blobs/${sha}`;
+  let res = await get(r, path, 'application/vnd.github.raw+json');
+  if (res.truncated && r.socket) {
+    // Fall back to `http-stream` (up to 64 MiB) for large text/JSON blobs (e.g. >11 MiB .xcstrings).
+    const streamed = await moduleGetStream(r.socket, r.item, apiPath(r, path), 'application/vnd.github.raw+json').catch(() => undefined);
+    if (!streamed || streamed.truncated) return false;
+    res = streamed;
+  } else if (res.truncated) {
+    return false;
+  }
+  const body = check(r, path, res);
+  const id = (await runGit([...r.git, 'hash-object', '-w', '--no-filters', '--stdin'], { input: body })).toString('utf8').trim();
+  if (id !== sha) throw fail(r, `blob ${sha} came back as ${id}`);
+  return true;
+}
+
+/** On-demand fetch for a blob that was previously absent from an already-mirrored tree. */
+export async function fetchMissingBlob(r: ModuleRepo, sha: string): Promise<boolean> {
+  if (!SHA.test(sha)) return false;
+  if ((await present(r, [sha])).has(sha)) return true;
+  return fetchSingleBlob(r, sha);
+}
+
 async function fetchBlobs(r: ModuleRepo, shas: string[]): Promise<void> {
   let next = 0;
   const worker = async () => {
     while (next < shas.length) {
       const sha = shas[next++]!;
       try {
-        const path = `/git/blobs/${sha}`;
-        const res = await get(r, path, 'application/vnd.github.raw+json');
-        // Larger than the module's answer cap (GitHub ignores Range here): the blob stays absent and the tools say so.
-        if (res.truncated) continue;
-        const body = check(r, path, res);
-        const id = (await runGit([...r.git, 'hash-object', '-w', '--no-filters', '--stdin'], { input: body })).toString('utf8').trim();
-        if (id !== sha) throw fail(r, `blob ${sha} came back as ${id}`);
+        await fetchSingleBlob(r, sha);
       } catch (err) {
         next = shas.length; // stop the other workers
         throw err;
@@ -235,4 +253,12 @@ export async function resolveModuleRef(r: ModuleRepo, ref: string): Promise<stri
 export async function mirroredCommit(git: string[], sha: string): Promise<string | undefined> {
   const out = await runGit([...git, 'log', '-1', '--format=%s', sha]).catch(() => undefined);
   return /^GitHub commit ([0-9a-f]{40})$/.exec(out?.toString('utf8').trim() ?? '')?.[1];
+}
+
+/** Reads committer (or author) ISO-8601 timestamp for a GitHub commit SHA via auth-mediation. */
+export async function commitTimestamp(r: ModuleRepo, ghSha: string): Promise<string | undefined> {
+  if (!SHA.test(ghSha)) return undefined;
+  const c = await getJson<{ committer?: { date?: unknown }; author?: { date?: unknown } }>(r, `/git/commits/${ghSha}`).catch(() => undefined);
+  const date = c?.committer?.date ?? c?.author?.date;
+  return typeof date === 'string' && date.trim() ? date.trim() : undefined;
 }

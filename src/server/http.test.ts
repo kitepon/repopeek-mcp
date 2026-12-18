@@ -68,7 +68,7 @@ test('stateless HTTP with Bearer: initialize, tools/list, tools/call', async (t)
   assert.equal(init.headers.get('mcp-session-id'), null);
   assert.equal((await parseMcpBody(init)).result.serverInfo.name, 'repopeek-mcp');
   const list = await parseMcpBody(await fetch(`${origin}/mcp`, { method: 'POST', headers: h, body: rpc(2, 'tools/list') }));
-  assert.deepEqual(list.result.tools.map((x: { name: string }) => x.name).sort(), ['grep', 'list_files', 'list_repos', 'read_file', 'read_files']);
+  assert.deepEqual(list.result.tools.map((x: { name: string }) => x.name).sort(), ['compare_commits', 'grep', 'list_files', 'list_repos', 'read_file', 'read_files', 'resolve_ref']);
   const call = await parseMcpBody(await fetch(`${origin}/mcp`, {
     method: 'POST', headers: h, body: rpc(3, 'tools/call', { name: 'read_file', arguments: { repo: 'fix/repo', path: 'README.md' } }),
   }));

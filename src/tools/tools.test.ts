@@ -303,3 +303,25 @@ test('github mode: bare clone on first use, fetch picks up new commits', async (
   const r = await failed.call('list_files', { repo: 'gh/missing' });
   assert.match(r.text, /^Error: could not clone gh\/missing from GitHub/);
 });
+
+test('W1-5: resolve_ref returns exact 40-char SHA + timestamp and compare_commits returns file stats + capped diff without secrets', async () => {
+  const { call } = await connect(LOCAL);
+  const v1 = await call('resolve_ref', { repo: 'fix/repo', ref: 'v1' });
+  assert.equal(v1.isError, undefined);
+  assert.match(v1.text, /^repo: fix\/repo\nref: v1\nsha: [0-9a-f]{40}\ncommitted_at: \d{4}-\d{2}-\d{2}T/m);
+
+  writeFileSync(join(work, 'src/a.ts'), 'export const a = "updated";\nconst b = 2;\n');
+  writeFileSync(join(work, '.env'), 'TOKEN=changed-secret\n');
+  git(work, 'add', 'src/a.ts', '.env');
+  git(work, 'commit', '-qm', 'update a and secret');
+
+  const cmp = await call('compare_commits', { repo: 'fix/repo', base: 'HEAD~1', head: 'HEAD' });
+  assert.equal(cmp.isError, undefined);
+  assert.match(cmp.text, /files=1 \(\+1\/-1\)/);
+  assert.match(cmp.text, /\+1\/-1 src\/a\.ts/);
+  assert.match(cmp.text, /-export const a = "needle";\n\+export const a = "updated";/);
+  assert.ok(!cmp.text.includes('.env') && !cmp.text.includes('changed-secret'), 'compare_commits must exclude secrets');
+
+  const capped = await call('compare_commits', { repo: 'fix/repo', base: 'HEAD~1', head: 'HEAD', max_chars: 40 });
+  assert.match(capped.text, /\[truncated diff at 40 chars/);
+});

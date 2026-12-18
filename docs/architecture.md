@@ -5,7 +5,7 @@ search GitHub repositories. Every read goes through `git` against a bare clone, 
 external auth module (module mode, optional), or an existing local repository; the working tree is never read. Every tool result is plain `type: "text"` content.
 
 ### Contracted internal consumers
-- **`BellTeamMCP`** (`bellteam-mcp`): consumes `POST /mcp` (`list_repos`, `list_files`, `read_file`, `read_files`, `grep`) via static Bearer auth (`auth-mediation` item `http repopeek-mcp`). RepoPeek remains standalone and never exposes write tools or internals.
+- **`BellTeamMCP`** (`bellteam-mcp`): consumes `POST /mcp` (`list_repos`, `list_files`, `read_file`, `read_files`, `grep`, `resolve_ref`, `compare_commits`) via static Bearer auth (`auth-mediation` item `http repopeek-mcp`). RepoPeek remains standalone and never exposes write tools or internals.
 
 ## Function diagram
 
@@ -15,13 +15,13 @@ external auth module (module mode, optional), or an existing local repository; t
 | `src/server/oauth.ts` | `mountOAuth(app, opts)`, `McpTokenOAuthProvider`, `sha256Hex`, `publicOrigin` | `http.ts` | `readEncryptedJson`, `writeEncryptedJson`, MCP SDK auth router, `AccessVerifier` |
 | `src/server/cf-access.ts` | `accessConfigFromEnv(env)`, `makeAccessVerifier(cfg)` | `http.ts` | `jose` (remote JWKS) |
 | `src/utils/store-cipher.ts` | `StoreCipher` (`fixed`, `fromModule`, `fromEnv`, `encrypt`, `decrypt`) | `http.ts`, `encrypted-json.ts` | `callAuth` |
-| `src/utils/auth-module.ts` | `callAuth(socket, request)` (wrap/unwrap), `moduleGet(socket, item, path, accept)` (http op, GET) | `store-cipher.ts`, `module-sync.ts` | unix socket (auth module) |
+| `src/utils/auth-module.ts` | `callAuth(socket, request)` (wrap/unwrap), `moduleGet(socket, item, path, accept)` (http op, GET), `moduleGetStream(socket, item, path, accept, maxBytes)` (http-stream op, GET) | `store-cipher.ts`, `module-sync.ts` | unix socket (auth module) |
 | `src/utils/encrypted-json.ts` | `readEncryptedJson`, `writeEncryptedJson` | `oauth.ts` | `StoreCipher`, fs |
 | `src/repo/config.ts` | `loadConfig(env)`, `matchesAllowlist`, `isSecretPath`, `globToRegExp` | `http.ts`, `repos.ts`, `tools.ts` | none |
 | `src/repo/git.ts` | `runGit(args, opts)` (optional stdin `input`), `spawnGit(args, opts)`, `githubCredentialEnv(token)`, `checkPath`, `checkRef`, `ToolError` | `repos.ts`, `module-sync.ts`, `tools.ts` | `git` via `execFile` / `spawn` (argument arrays, no shell) |
 | `src/repo/module-sync.ts` | `syncDefaultBranch(repo, seen)`, `resolveModuleRef(repo, ref)`, `mirroredCommit(git, sha)`, `RepoGone` | `repos.ts` | `moduleGet`, `runGit` (`init`, `cat-file --batch-check`, `hash-object -w`, `mktree --missing`, `commit-tree`, `update-ref`, `symbolic-ref`, `log -1`) |
 | `src/repo/repos.ts` | `RepoRegistry` (`resolve`, `list`, `syncAll`, `syncModule`, `startFetchLoop`); owns the per-repo last sync failure (`SyncFailure`, in memory) | `http.ts`, `tools.ts` | `runGit`, `githubCredentialEnv`, `matchesAllowlist`, `syncDefaultBranch`, `resolveModuleRef`, `mirroredCommit` |
-| `src/tools/tools.ts` | `listRepos`, `listFiles`, `readFile`, `readFiles`, `grep` (each returns text) | `register.ts`, tests | `RepoRegistry.resolve`, `RepoSource.resolveRef` (module mode), `runGit`, `spawnGit`, `isSecretPath`, `checkPath`, `checkRef` |
+| `src/tools/tools.ts` | `listRepos`, `listFiles`, `readFile`, `readFiles`, `grep`, `resolveRef`, `compareCommits` (each returns text) | `register.ts`, tests | `RepoRegistry.resolve`, `RepoSource.resolveRef` / `fetchMissingBlob` / `refresh` (module/github mode), `runGit`, `spawnGit`, `isSecretPath`, `checkPath`, `checkRef` |
 | `src/tools/register.ts` | `registerTools(server, ctx)` | `http.ts` | `tools.ts`, MCP SDK `registerTool` |
 
 There are no write tools. The only processes that change disk state are `git clone --bare` / `git fetch` of
@@ -71,7 +71,7 @@ backend.
 | 2 | `commitSha` | `/<name>/commits/<ref>`, `accept: application/vnd.github.sha` | GitHub commit sha (40 hex); 404/422 = ref unknown |
 | 3 | `syncCommit` | `/<name>/git/commits/<sha>` | root tree sha; if that tree object is already in the mirror, skip to step 7 |
 | 4 | `syncTree` | `/<name>/git/trees/<tree>?recursive=1` | entries grouped per tree. GitHub `truncated: true` (or a module-truncated answer) falls back to `/<name>/git/trees/<sha>` per subtree, skipping subtrees the mirror already has |
-| 5 | blobs | `/<name>/git/blobs/<sha>`, `accept: application/vnd.github.raw+json` | only blobs missing from the mirror (`cat-file --batch-check`), 4 at a time; `hash-object -w --stdin` and the id must equal the sha. A `truncated` blob answer (file over the module's answer cap; GitHub ignores `Range` on this endpoint) is skipped and the blob stays absent. Submodule entries (`commit`) are not fetched |
+| 5 | blobs | `/<name>/git/blobs/<sha>`, `accept: application/vnd.github.raw+json` | only blobs missing from the mirror (`cat-file --batch-check`), 4 at a time; `hash-object -w --stdin` and the id must equal the sha. When `http` returns `truncated: true` (>11 MiB), falls back to `http-stream` up to 64 MiB (mirroring large text/JSON files such as >11 MiB `.xcstrings`); blobs exceeding 64 MiB stay absent and are named (`too large to mirror`). Already-mirrored trees with previously absent blobs self-heal on-demand via `fetchMissingBlob` on read. Submodule entries (`commit`) are not fetched |
 | 6 | trees | | `mktree -z --missing` bottom-up for every missing tree; each id must equal GitHub's tree sha, the root included |
 | 7 | commit | | `commit-tree --no-gpg-sign` with fixed author/committer/date and message `GitHub commit <sha>`: deterministic local snapshot commit, no parents (no history) |
 | 8 | refs | | default branch: `update-ref refs/heads/<branch>` and `symbolic-ref HEAD`. Other refs (tags, branches, GitHub shas): steps 2, 3, 7 on every tool call that names them (`resolveModuleRef`); trees already in the mirror are not fetched again |

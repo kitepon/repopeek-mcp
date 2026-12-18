@@ -14,16 +14,23 @@ export const EXCLUDED_DIRS = new Set([
   '__pycache__', '.venv', 'venv', '.tox', '.gradle', 'Pods', 'coverage', '.cache',
 ]);
 
-type Commit = { sha: string; header: string; at: string };
+type Commit = { sha: string; github?: string; label: string; header: string; at: string };
 
-async function resolveCommit(src: RepoSource, rawRef: string | undefined): Promise<Commit> {
+async function resolveCommit(src: RepoSource, rawRef: string | undefined, forceRemote = false): Promise<Commit> {
   const ref = checkRef(rawRef);
-  const out = await runGit([...src.git, 'rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`]).catch(async () => {
-    const sha = await src.resolveRef?.(ref); // module mode: a ref the mirror lacks is synced on demand
-    if (!sha) throw new ToolError(`Error: ref "${ref}" not found in ${src.name}.`);
-    return Buffer.from(sha);
-  });
-  const sha = out.toString('utf8').trim();
+  let sha: string;
+  if (forceRemote && src.resolveRef && ref !== 'HEAD') {
+    const remoteSha = await src.resolveRef(ref);
+    if (!remoteSha) throw new ToolError(`Error: ref "${ref}" not found in ${src.name}.`);
+    sha = remoteSha;
+  } else {
+    const out = await runGit([...src.git, 'rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`]).catch(async () => {
+      const remoteSha = await src.resolveRef?.(ref); // module mode: a ref the mirror lacks is synced on demand
+      if (!remoteSha) throw new ToolError(`Error: ref "${ref}" not found in ${src.name}.`);
+      return Buffer.from(remoteSha);
+    });
+    sha = out.toString('utf8').trim();
+  }
   let label = ref;
   if (ref === 'HEAD') {
     const head = await runGit([...src.git, 'symbolic-ref', '--quiet', '--short', 'HEAD']).catch(() => undefined);
@@ -32,7 +39,7 @@ async function resolveCommit(src: RepoSource, rawRef: string | undefined): Promi
   const github = await src.mirrorOf?.(sha); // module mode: name GitHub's commit, not the local snapshot
   const at = `${label} (${github ? `GitHub ${github}` : sha.slice(0, 7)})`;
   const warning = ref === 'HEAD' ? staleNote(src.stale, github) : '';
-  return { sha, at, header: `${warning ? `${warning}\n` : ''}${src.name}@${at}` };
+  return { sha, github, label, at, header: `${warning ? `${warning}\n` : ''}${src.name}@${at}` };
 }
 
 /** A warning when the last default-branch sync failed and GitHub may be ahead of `mirrored`; '' otherwise. */
@@ -146,9 +153,15 @@ async function renderFile(
 ): Promise<string> {
   const path = checkPath(rawPath);
   refuseSecret(ctx.cfg, path);
-  const type = await objectType(src, c, path);
+  let type = await objectType(src, c, path);
   if (!type) throw notFound(path, c);
   if (type === 'tree') throw new ToolError(`Error: "${path || '/'}" is a directory; use list_files.`);
+  if (type === 'missing' && src.fetchMissingBlob) {
+    const blobSha = (await runGit([...src.git, 'rev-parse', '--verify', '--quiet', `${c.sha}:${path}`]).catch(() => undefined))?.toString('utf8').trim();
+    if (blobSha && (await src.fetchMissingBlob(blobSha))) {
+      type = 'blob';
+    }
+  }
   if (type === 'missing') throw tooLarge(path, c);
   if (type !== 'blob') throw notFound(path, c);
   const data = await runGit([...src.git, 'cat-file', 'blob', `${c.sha}:${path}`]);
@@ -411,4 +424,87 @@ export async function grep(
   }
   if (unread.length) out.push(`[not searched, too large to mirror: ${[...new Set(unread)].join(', ')}]`);
   return out.join('\n');
+}
+
+/** W1-5: Resolve a branch, tag, or commit ref to its exact 40-char commit SHA and committer timestamp. */
+export async function resolveRef(
+  ctx: ToolContext,
+  args: { repo: string; ref?: string; fresh?: boolean }
+): Promise<string> {
+  const fresh = args.fresh ?? true;
+  const ref = checkRef(args.ref);
+  let src = await ctx.registry.resolve(args.repo);
+  if (fresh && src.refresh && (ref === 'HEAD' || src.mode === 'github')) {
+    await src.refresh();
+    src = await ctx.registry.resolve(args.repo);
+  }
+  const c = await resolveCommit(src, ref, fresh && src.mode === 'module');
+  const exactSha = c.github ?? c.sha;
+  let committedAt: string | undefined;
+  if (src.mode === 'module' && c.github && src.commitDate) {
+    committedAt = await src.commitDate(c.github);
+  } else {
+    committedAt = (await runGit([...src.git, 'log', '-1', '--format=%cI', c.sha]).catch(() => undefined))?.toString('utf8').trim();
+  }
+  const lines = [
+    `repo: ${src.name}`,
+    `ref: ${c.label}`,
+    `sha: ${exactSha}`,
+    `committed_at: ${committedAt || 'unknown'}`,
+    `source: ${src.mode} (fresh=${fresh})`,
+  ];
+  const warning = ref === 'HEAD' ? staleNote(src.stale, c.github) : '';
+  if (warning) lines.push(warning);
+  return lines.join('\n');
+}
+
+const COMPARE_DEFAULT_MAX_CHARS = 40_000;
+const COMPARE_HARD_MAX_CHARS = 100_000;
+
+/** W1-5: Compare two refs/commits returning changed file stats and a capped unified diff (secrets excluded). */
+export async function compareCommits(
+  ctx: ToolContext,
+  args: { repo: string; base: string; head: string; path?: string; max_chars?: number }
+): Promise<string> {
+  const path = checkPath(args.path);
+  refuseSecret(ctx.cfg, path);
+  const src = await ctx.registry.resolve(args.repo);
+  const baseCommit = await resolveCommit(src, args.base);
+  const headCommit = await resolveCommit(src, args.head);
+  const pathspec = path ? ['--', path] : [];
+
+  const numstatRaw = (await runGit([...src.git, 'diff', '--numstat', '--no-renames', baseCommit.sha, headCommit.sha, ...pathspec])).toString('utf8');
+  const files: Array<{ file: string; added: string; deleted: string }> = [];
+  let totalAdded = 0;
+  let totalDeleted = 0;
+  for (const line of numstatRaw.split('\n')) {
+    if (!line) continue;
+    const [added, deleted, ...rest] = line.split('\t');
+    const file = rest.join('\t');
+    if (!file || isSecretPath(ctx.cfg.secretPatterns, file)) continue;
+    files.push({ file, added: added ?? '0', deleted: deleted ?? '0' });
+    if (/^\d+$/.test(added ?? '')) totalAdded += Number(added);
+    if (/^\d+$/.test(deleted ?? '')) totalDeleted += Number(deleted);
+  }
+
+  const lines = [
+    `${src.name} compare ${baseCommit.at} .. ${headCommit.at}${path ? ` path=${path}` : ''}`,
+    `files=${files.length} (+${totalAdded}/-${totalDeleted})`,
+  ];
+  if (!files.length) {
+    lines.push('No differences.');
+    return lines.join('\n');
+  }
+  lines.push(...files.map((f) => (f.added === '-' ? `binary ${f.file}` : `+${f.added}/-${f.deleted} ${f.file}`)));
+
+  const cap = clamp(args.max_chars, COMPARE_DEFAULT_MAX_CHARS, COMPARE_HARD_MAX_CHARS);
+  const diffRaw = (
+    await runGit([...src.git, 'diff', '--no-color', '--no-renames', '-U3', baseCommit.sha, headCommit.sha, '--', ...files.map((f) => f.file)])
+  ).toString('utf8');
+  if (diffRaw.length > cap) {
+    lines.push('', diffRaw.slice(0, cap), `[truncated diff at ${cap} chars of ${diffRaw.length} total; pass path or higher max_chars up to ${COMPARE_HARD_MAX_CHARS}]`);
+  } else if (diffRaw.trim()) {
+    lines.push('', diffRaw.trimEnd());
+  }
+  return lines.join('\n');
 }
