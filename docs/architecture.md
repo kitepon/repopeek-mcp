@@ -2,10 +2,13 @@
 
 RepoPeek is a read-only MCP server. It lets any MCP client (including `BellTeamMCP` via internal `POST /mcp` with static Bearer auth) browse and
 search GitHub repositories. Every read goes through `git` against a bare clone, a bare mirror built through an
-external auth module (module mode, optional), or an existing local repository; the working tree is never read. Every tool result is plain `type: "text"` content.
+external auth module (module mode, optional), or an existing local repository; the working tree is never read. Pull request
+and CI metadata (`list_open_pulls`, `get_commit_checks`) come from the GitHub REST API under `/repos/<owner>/<name>/` through
+the same credential route (module mode: the auth module's `http` op; github mode: `GITHUB_TOKEN`). Every tool result is plain
+`type: "text"` content, except a successful `read_image` (one text line plus one `type: "image"` block).
 
 ### Contracted internal consumers
-- **`BellTeamMCP`** (`bellteam-mcp`): consumes `POST /mcp` (`list_repos`, `list_files`, `read_file`, `read_files`, `grep`, `resolve_ref`, `compare_commits`) via static Bearer auth (`auth-mediation` item `http repopeek-mcp`). RepoPeek remains standalone and never exposes write tools or internals.
+- **`BellTeamMCP`** (`bellteam-mcp`): consumes `POST /mcp` (`list_repos`, `list_files`, `read_file`, `read_files`, `grep`, `resolve_ref`, `compare_commits`, `list_open_pulls`, `get_commit_checks`, `read_image`) via static Bearer auth (`auth-mediation` item `http repopeek-mcp`). RepoPeek remains standalone and never exposes write tools or internals.
 
 ## Function diagram
 
@@ -19,9 +22,10 @@ external auth module (module mode, optional), or an existing local repository; t
 | `src/utils/encrypted-json.ts` | `readEncryptedJson`, `writeEncryptedJson` | `oauth.ts` | `StoreCipher`, fs |
 | `src/repo/config.ts` | `loadConfig(env)`, `matchesAllowlist`, `isSecretPath`, `globToRegExp` | `http.ts`, `repos.ts`, `tools.ts` | none |
 | `src/repo/git.ts` | `runGit(args, opts)` (optional stdin `input`), `spawnGit(args, opts)`, `githubCredentialEnv(token)`, `checkPath`, `checkRef`, `ToolError` | `repos.ts`, `module-sync.ts`, `tools.ts` | `git` via `execFile` / `spawn` (argument arrays, no shell) |
-| `src/repo/module-sync.ts` | `syncDefaultBranch(repo, seen)`, `resolveModuleRef(repo, ref)`, `mirroredCommit(git, sha)`, `RepoGone` | `repos.ts` | `moduleGet`, `runGit` (`init`, `cat-file --batch-check`, `hash-object -w`, `mktree --missing`, `commit-tree`, `update-ref`, `symbolic-ref`, `log -1`) |
-| `src/repo/repos.ts` | `RepoRegistry` (`resolve`, `list`, `syncAll`, `syncModule`, `startFetchLoop`); owns the per-repo last sync failure (`SyncFailure`, in memory) | `http.ts`, `tools.ts` | `runGit`, `githubCredentialEnv`, `matchesAllowlist`, `syncDefaultBranch`, `resolveModuleRef`, `mirroredCommit` |
-| `src/tools/tools.ts` | `listRepos`, `listFiles`, `readFile`, `readFiles`, `grep`, `resolveRef`, `compareCommits` (each returns text) | `register.ts`, tests | `RepoRegistry.resolve`, `RepoSource.resolveRef` / `fetchMissingBlob` / `refresh` (module/github mode), `runGit`, `spawnGit`, `isSecretPath`, `checkPath`, `checkRef` |
+| `src/repo/module-sync.ts` | `syncDefaultBranch(repo, seen)`, `resolveModuleRef(repo, ref)`, `mirroredCommit(git, sha)`, `moduleApiGet(repo, path)` (REST GET under the repo), `RepoGone` | `repos.ts` | `moduleGet`, `runGit` (`init`, `cat-file --batch-check`, `hash-object -w`, `mktree --missing`, `commit-tree`, `update-ref`, `symbolic-ref`, `log -1`) |
+| `src/repo/repos.ts` | `RepoRegistry` (`resolve`, `list`, `syncAll`, `syncModule`, `startFetchLoop`); owns the per-repo last sync failure (`SyncFailure`, in memory); `RepoSource.api(path)` (module: `moduleApiGet`; github: `fetch` to `api.github.com` with `GITHUB_TOKEN`, no redirects, 30 s; local: absent) | `http.ts`, `tools.ts` | `runGit`, `githubCredentialEnv`, `matchesAllowlist`, `syncDefaultBranch`, `resolveModuleRef`, `mirroredCommit`, `moduleApiGet`, `fetch` |
+| `src/tools/tools.ts` | `listRepos`, `listFiles`, `readFile`, `readFiles`, `grep`, `resolveRef`, `compareCommits`, `listOpenPulls`, `getCommitChecks` (each returns text), `readImage` (`{data, mimeType, text}`), `checksVerdict` | `register.ts`, tests | `RepoRegistry.resolve`, `RepoSource.resolveRef` / `fetchMissingBlob` / `refresh` (module/github mode), `runGit`, `spawnGit`, `isSecretPath`, `checkPath`, `checkRef` |
+| `src/tools/image.ts` | `rasterInfo(buf)` (PNG/JPEG/WebP mime + natural size from header bytes), `rasterizeSvg(svg, maxSide)` | `tools.ts`, tests | `@resvg/resvg-wasm` (WebAssembly: no filesystem, no network, no fonts) |
 | `src/tools/register.ts` | `registerTools(server, ctx)` | `http.ts` | `tools.ts`, MCP SDK `registerTool` |
 
 There are no write tools. The only processes that change disk state are `git clone --bare` / `git fetch` of
@@ -42,7 +46,17 @@ inside `REPOPEEK_DATA_DIR/repos`, and the encrypted OAuth store.
 | 6 | `checkRef` / `checkPath` | ref, path, glob | refuse leading `-` refs, `..` segments, absolute paths, pathspec magic; secret-path patterns refused |
 | 7 | `runGit` / `spawnGit` | argument array | `git rev-parse --verify --end-of-options <ref>^{commit}` then `ls-tree` / `cat-file blob` / `grep` against `<sha>` or `<sha>:<path>`; never a shell, never the working tree. Module mode only: a ref the mirror does not know goes to `RepoSource.resolveRef` (module sync, on-demand ref) before "ref not found" |
 | 8 | `tools.ts` formatter | git output | secret paths and vendor dirs filtered, `list_files` `glob` filter applied before entry cap, `read_files` per-file line ranges applied, `grep` optional `context` (0-20) reads 1 blob per matched file with merged windows (`N:` match / `N-` context, indentation preserved, 40k cap; 0/omitted byte-identical), caps applied, line numbers added, binary detected, truncation hint appended. Module mode: header names the mirrored GitHub commit; a default-branch read after a failed sync starts with the stale warning; blobs absent from the mirror are named (`too large to mirror`) |
-| 9 | response | text | `content: [{type: "text", text}]` (several text blocks for `read_files`); never resource / embedded resource / image |
+| 9 | response | text | `content: [{type: "text", text}]` (several text blocks for `read_files`); `read_image` success: `[{type: "text"}, {type: "image", data, mimeType}]` (PNG/JPEG/WebP as stored, SVG rendered to PNG with the longer side capped at 2048 px); never resource / embedded resource |
+
+### GitHub metadata request (`list_open_pulls`, `get_commit_checks`)
+
+| Step | Where | Input | Output / failure |
+|---|---|---|---|
+| 1 | `RepoRegistry.resolve` | `owner/name` | same allowlist gate as every tool; local mode has no `api` -> `Error: ... local source with no GitHub API` |
+| 2 | `getCommitChecks` | `sha` | must be 40 hex (no refs: the intake checks one frozen commit); else refused before any request |
+| 3 | `RepoSource.api` | fixed paths only: `/pulls?state=open&per_page=100&page=N`, `/commits/<sha>/check-runs?per_page=100&page=N`, `/commits/<sha>/status?per_page=100` (at most 10 pages) | module: auth module `http` op on the item (GET under `/repos/<owner>/`, credential added by the module); github: `fetch` with `GITHUB_TOKEN` bearer, `redirect: error`, 30 s timeout |
+| 4 | `apiJson` | status + body | 200 JSON; 404 / other status / bad JSON / module truncation -> text error naming the status |
+| 5 | formatter | JSON | open PR lines (`#n title head -> base head=<sha> by <login> updated <time>`); checks: `verdict: green / failing / pending / none` from every check run (failing conclusions: failure, timed_out, cancelled, action_required, startup_failure, stale) and commit status, then one line per run / status |
 
 ### Background fetch loop (github mode)
 
@@ -132,7 +146,10 @@ loopback and at the public URL).
 | wrong-target access | `ALLOWED_REPOS` empty or unset refuses every repo; entries are `owner/name` or `owner/*` (case-insensitive) |
 | wrong-target access | path with a `..` segment, absolute path, ref starting with `-`, glob with pathspec magic (leading `:`) refused; git always gets argument arrays, `--end-of-options` / `--`, and tree-ish `<sha>:<path>` |
 | secret exposure | secret path patterns (any path segment, case-insensitive): `.env`, `.env.*`, `*.pem`, `*.key`, `*secret*`, `id_rsa*`, `id_ed25519*`, `*.p12`, `*.pfx`, `credentials.json`, plus `REPOPEEK_SECRET_PATTERNS`. Absent from list_files, grep hits, and compare_commits (numstat read with `-z` NUL-separated unquoted paths and diff invoked with `:(literal)<kept>` plus `:(exclude,literal)<secret>` pathspecs so neither crafted filenames like `*`/`:...` nor file-to-directory transitions like `config` -> `config/.env` can widen the diff past the secret filter), refused by read_file/read_files and as a list/grep/compare path |
-| secret exposure | GitHub token only via env for clone/fetch, never in argv, URL or tool output; OAuth store encrypted |
+| secret exposure | GitHub token only via env for clone/fetch and the REST `Authorization` header (github mode), never in argv, URL or tool output; OAuth store encrypted |
+| secret exposure | `read_image`: the same path checks and secret-path refusal as `read_file`; size cap `REPOPEEK_IMAGE_MAX_BYTES` (source and rendered PNG); SVG is rendered in WebAssembly with no filesystem or network, so `<image href>` to a local path or URL is never loaded |
+| resource exhaustion (server memory) | `read_image` SVG render scaled so the longer side is at most 2048 px whatever size the SVG declares |
+| wrong-target access | REST calls use fixed paths built from the allowlisted repo and a 40-hex sha; module mode stays under the item base `/repos/<owner>/` |
 | secret exposure | module mode: RepoPeek never holds the PAT; the auth module adds it to each GET and scrubs it from answers |
 | wrong-target access | module mode: repo name and on-demand ref checked before they become a module path (no `..`, no `.` segment); the module enforces the item's base prefix and GET |
 | unauthenticated access | server refuses to start unless trimmed `REPOPEEK_TOKEN_SHA256` is 64 hex chars; `/mcp` without a valid Bearer is 401; `/authorize` & `/register` require `redirect_uri` in `REPOPEEK_OAUTH_ALLOWED_REDIRECT_URIS` (empty = fail closed) and token-form mode requires the token on every authorization |
@@ -155,6 +172,7 @@ loopback and at the public URL).
 | `REPOPEEK_GREP_MAX_RESULTS` | `50` | grep default hit cap |
 | `REPOPEEK_GREP_MAX_RESULTS_LIMIT` | `500` | hard max for the `max_results` argument |
 | `REPOPEEK_GREP_LINE_MAX_CHARS` | `300` | grep line trim |
+| `REPOPEEK_IMAGE_MAX_BYTES` | `5242880` | read_image cap on the stored file and on the PNG rendering of an SVG |
 | `REPOPEEK_TOKEN_SHA256` | required | SHA-256 hex of the shared Bearer token |
 | `REPOPEEK_PUBLIC_URL` | `http://localhost:<PORT>` | public origin advertised in OAuth metadata |
 | `REPOPEEK_ACCESS_TEAM_DOMAIN`, `REPOPEEK_ACCESS_AUD`, `REPOPEEK_ACCESS_EMAILS` | unset | Cloudflare Access gate on `/authorize` (first two together; emails optional allow-list) |

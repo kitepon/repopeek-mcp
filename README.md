@@ -16,12 +16,12 @@
 
 [RepoPatch (Write Sibling)](https://github.com/kitepon/repopatch-mcp) · [Tools](docs/tools.md) · [Architecture](docs/architecture.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Releases](https://github.com/kitepon/repopeek-mcp/releases) · [MIT License](LICENSE)
 
-**Least-privilege read-only GitHub MCP server (5 tools) over bare `git` — plain-text output, deny-by-default.**
+**Least-privilege read-only GitHub MCP server (10 tools) over bare `git` — plain-text output (plus `read_image`), deny-by-default.**
 
 Built and maintained by [Quo](https://x.com/QLyun35332) at [kitepon.dev](https://kitepon.dev/en).
 
 > **Part of the [kitepon](https://kitepon.dev) GitHub MCP pair:**
-> **RepoPeek** (read-only, 5 tools — this repo) + **[RepoPatch](https://github.com/kitepon/repopatch-mcp)** (write-scoped diff commits & draft PRs, 5 tools).
+> **RepoPeek** (read-only, 10 tools — this repo) + **[RepoPatch](https://github.com/kitepon/repopatch-mcp)** (write-scoped diff commits & draft PRs, 5 tools).
 > Split read and write into two small, auditable servers so AI agents get read access everywhere and write access only when editing.
 
 ---
@@ -29,24 +29,24 @@ Built and maintained by [Quo](https://x.com/QLyun35332) at [kitepon.dev](https:/
 ## Why RepoPeek?
 
 1. **Blast-radius isolation:** Most AI sessions only need to read code. RepoPeek has **zero write tools**, reads only from bare `git` objects (never a working tree, never a shell), and denies every repository unless explicitly listed in `ALLOWED_REPOS`.
-2. **Plain-text connector reliability:** Every tool result — errors included — is plain `type: "text"` content. Web connectors such as Gemini's custom MCP connector (which drop file bodies returned as MCP `resource` blocks) receive complete file contents reliably.
+2. **Plain-text connector reliability:** Every tool result — errors included — is plain `type: "text"` content, except `read_image`, which adds one `type: "image"` block (PNG/JPEG/WebP, SVG rendered to PNG). Web connectors such as Gemini's custom MCP connector (which drop file bodies returned as MCP `resource` blocks) receive complete file contents reliably.
 
 ### Official GitHub MCP vs. RepoPeek + RepoPatch
 
 | Capability | Official GitHub MCP | RepoPeek + RepoPatch |
 |---|---|---|
-| Tool surface | ~50+ tools in one server | **5 read** (RepoPeek) + **5 write** (RepoPatch) |
+| Tool surface | ~50+ tools in one server | **10 read** (RepoPeek) + **5 write** (RepoPatch) |
 | Read / write token split | Shared token | **Strictly separated** (read-only PAT vs. write-scoped PAT) |
 | Large-file edits | Full-file `push_files` / `create_or_update_file` (truncates on LLM output limits) | **Server-side diff patching** (`old_text -> new_text`, atomic 1-commit push) |
 | Default-branch & force-push safety | Relies on prompt discipline / repo rules | **Hard-refused in server** (`main`/`master`/`default_branch`, `force: false`, secret-path blocks) |
-| Plain-text web connectors (Gemini, etc.) | Mixed `resource` / JSON blocks | **100% plain `type: "text"`** results |
+| Plain-text web connectors (Gemini, etc.) | Mixed `resource` / JSON blocks | **Plain `type: "text"`** results (one image block only from `read_image`) |
 
 ### How the pair fits together
 
 ```mermaid
 flowchart LR
   Client["AI Client (Gemini, Claude, Cursor, Codex)"]
-  Peek["RepoPeek (5 read tools)<br/>bare git · plain text"]
+  Peek["RepoPeek (10 read tools)<br/>bare git · plain text + read_image"]
   Patch["RepoPatch (5 write tools)<br/>branch · atomic diff · draft PR"]
   GH["GitHub (repos / Git Data API)"]
 

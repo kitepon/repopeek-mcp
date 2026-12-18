@@ -1,22 +1,28 @@
 /**
- * MCP registration of the five read-only tools. Every result, errors included, is type:"text" content only.
+ * MCP registration of the read-only tools. Every result, errors included, is type:"text" content only, except a
+ * successful read_image (one text line plus one image block).
  */
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { GitError, ToolError } from '../repo/git.js';
-import { compareCommits, grep, listFiles, listRepos, readFile, readFiles, resolveRef, type ToolContext } from './tools.js';
+import {
+  compareCommits, getCommitChecks, grep, listFiles, listOpenPulls, listRepos, readFile, readFiles, readImage, resolveRef,
+  type ImageResult, type ToolContext,
+} from './tools.js';
 
 const text = (blocks: string[], isError = false): CallToolResult => ({
   content: blocks.map((t) => ({ type: 'text' as const, text: t })),
   ...(isError ? { isError: true } : {}),
 });
 
-async function run(fn: () => Promise<string | { blocks: string[]; isError: boolean }>): Promise<CallToolResult> {
+async function run(fn: () => Promise<string | { blocks: string[]; isError: boolean } | ImageResult>): Promise<CallToolResult> {
   try {
     const out = await fn();
-    return typeof out === 'string' ? text([out]) : text(out.blocks, out.isError);
+    if (typeof out === 'string') return text([out]);
+    if ('blocks' in out) return text(out.blocks, out.isError);
+    return { content: [{ type: 'text', text: out.text }, { type: 'image', data: out.data, mimeType: out.mimeType }] };
   } catch (err) {
     if (err instanceof ToolError) return text([err.message], true);
     if (err instanceof GitError) return text([`Error: ${err.message}`], true);
@@ -134,5 +140,39 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
       annotations: readOnly,
     },
     (args) => run(() => compareCommits(ctx, args))
+  );
+  server.registerTool(
+    'list_open_pulls',
+    {
+      description: 'List the open pull requests of a GitHub-backed repository with number, title, head and base branch, head commit SHA, author and last update.',
+      inputSchema: { repo },
+      annotations: readOnly,
+    },
+    (args) => run(() => listOpenPulls(ctx, args))
+  );
+  server.registerTool(
+    'get_commit_checks',
+    {
+      description: 'Report the CI state of one exact commit: every GitHub check run and commit status, with an overall verdict (green, failing, pending or none).',
+      inputSchema: {
+        repo,
+        sha: z.string().min(1, 'sha is required (full 40-character commit SHA)').describe('Full 40-character commit SHA (resolve_ref returns one)'),
+      },
+      annotations: readOnly,
+    },
+    (args) => run(() => getCommitChecks(ctx, args))
+  );
+  server.registerTool(
+    'read_image',
+    {
+      description: `Read one PNG, JPEG, WebP or SVG file as an image with its natural width x height and byte size (SVG is rendered to PNG). Files over ${caps.imageMaxBytes} bytes are refused.`,
+      inputSchema: {
+        repo,
+        path: z.string().min(1, 'path is required (image file inside the repo)').describe('Image file path inside the repo'),
+        ref,
+      },
+      annotations: readOnly,
+    },
+    (args) => run(() => readImage(ctx, args))
   );
 }
