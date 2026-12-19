@@ -4,6 +4,9 @@
 
 import { resolve } from 'node:path';
 
+/** Per-image cap of BellTeam show_image (Wave 2 image contract, G3): read_image never returns more than it can deliver. */
+export const SHOW_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+
 export type Caps = {
   listMaxEntries: number;
   readMaxChars: number;
@@ -97,7 +100,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       grepMaxResults: Math.min(int(env, 'REPOPEEK_GREP_MAX_RESULTS', 50), grepMaxResultsLimit),
       grepMaxResultsLimit,
       grepLineMaxChars: int(env, 'REPOPEEK_GREP_LINE_MAX_CHARS', 300),
-      imageMaxBytes: int(env, 'REPOPEEK_IMAGE_MAX_BYTES', 4 * 1024 * 1024),
+      imageMaxBytes: int(env, 'REPOPEEK_IMAGE_MAX_BYTES', SHOW_IMAGE_MAX_BYTES),
     },
   };
 }
