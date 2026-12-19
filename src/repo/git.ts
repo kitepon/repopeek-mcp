@@ -3,6 +3,7 @@
  */
 
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { MEMORY_READ_MAX_BYTES } from '../utils/limits.js';
 
 /** An expected, user-facing failure: its message is the tool's error text. */
 export class ToolError extends Error {}
@@ -46,7 +47,7 @@ export function runGit(args: string[], opts: GitOptions = {}): Promise<Buffer> {
         encoding: 'buffer',
         env: gitEnv(opts.env),
         timeout: opts.timeoutMs ?? 60_000,
-        maxBuffer: opts.maxBuffer ?? 64 * 1024 * 1024,
+        maxBuffer: opts.maxBuffer ?? MEMORY_READ_MAX_BYTES,
       },
       (err, stdout, stderr) => {
         if (err) {
