@@ -14,6 +14,7 @@ import { RepoRegistry } from '../repo/repos.js';
 import { rasterInfo, rasterizeSvg } from './image.js';
 import { registerTools } from './register.js';
 import { checksVerdict } from './tools.js';
+import { MEMORY_READ_MAX_BYTES } from '../utils/limits.js';
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'init.defaultBranch=main', ...args], { cwd }).toString();
@@ -46,6 +47,7 @@ const files: Record<string, string | Buffer> = {
   'assets/broken.svg': 'not an svg at all',
   'assets/my-secret.png': png,
   'README.md': '# fixture\n',
+  'assets/over.png': Buffer.alloc(MEMORY_READ_MAX_BYTES + 1),
 };
 for (const [p, body] of Object.entries(files)) {
   mkdirSync(dirname(join(work, p)), { recursive: true });
@@ -131,9 +133,9 @@ test('read_image caps huge SVG sizes, never loads external hrefs, and refuses se
   assert.equal(broken.isError, true);
   assert.match(broken.text, /not a renderable SVG/);
 
-  const capped = await (await connect({ ...LOCAL, REPOPEEK_IMAGE_MAX_BYTES: '10' }))('read_image', { repo: 'fix/repo', path: 'assets/photo.jpg' });
-  assert.equal(capped.isError, true);
-  assert.match(capped.text, /41 bytes, over the image cap of 10 bytes/);
+  const over = await call('read_image', { repo: 'fix/repo', path: 'assets/over.png' });
+  assert.equal(over.isError, true);
+  assert.match(over.text, /is 104857601 bytes, over the 104857600-byte in-memory ceiling/);
 
   const traversal = await call('read_image', { repo: 'fix/repo', path: '../etc/passwd' });
   assert.equal(traversal.isError, true);

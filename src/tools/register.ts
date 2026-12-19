@@ -165,7 +165,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool(
     'read_image',
     {
-      description: `Read one PNG, JPEG, WebP or SVG file as an image with its natural width x height and byte size (SVG is rendered to PNG). Files over ${caps.imageMaxBytes} bytes are refused.`,
+      description: `Read one PNG, JPEG, WebP or SVG file as an image with its natural width x height and byte size (SVG is rendered to PNG).`,
       inputSchema: {
         repo,
         path: z.string().min(1, 'path is required (image file inside the repo)').describe('Image file path inside the repo'),

@@ -6,6 +6,7 @@
 import { globToRegExp, isSecretPath, type Config } from '../repo/config.js';
 import { checkPath, checkRef, GitError, runGit, spawnGit, ToolError } from '../repo/git.js';
 import type { RepoRegistry, RepoSource, SyncFailure } from '../repo/repos.js';
+import { MEMORY_READ_MAX_BYTES } from '../utils/limits.js';
 import { rasterInfo, rasterizeSvg } from './image.js';
 
 export type ToolContext = { cfg: Config; registry: RepoRegistry };
@@ -158,6 +159,10 @@ async function readBlob(src: RepoSource, c: Commit, path: string): Promise<Buffe
   }
   if (type === 'missing') throw tooLarge(path, c);
   if (type !== 'blob') throw notFound(path, c);
+  const size = Number((await runGit([...src.git, 'cat-file', '-s', `${c.sha}:${path}`])).toString('utf8').trim());
+  if (size > MEMORY_READ_MAX_BYTES) {
+    throw new ToolError(`Error: "${path}" at ${c.at} is ${size} bytes, over the ${MEMORY_READ_MAX_BYTES}-byte in-memory ceiling, so it cannot be read here.`);
+  }
   return runGit([...src.git, 'cat-file', 'blob', `${c.sha}:${path}`]);
 }
 
@@ -644,8 +649,6 @@ export async function readImage(ctx: ToolContext, args: { repo: string; path: st
   const src = await ctx.registry.resolve(args.repo);
   const c = await resolveCommit(src, args.ref);
   const data = await readBlob(src, c, path);
-  const max = ctx.cfg.caps.imageMaxBytes;
-  if (data.length > max) throw new ToolError(`Error: "${path}" is ${data.length} bytes, over the image cap of ${max} bytes.`);
   const info = rasterInfo(data);
   if (info) {
     return { data: data.toString('base64'), mimeType: info.mime, text: `${c.header} ${path} ${info.mime} ${info.width}x${info.height} ${data.length} bytes` };
@@ -657,7 +660,6 @@ export async function readImage(ctx: ToolContext, args: { repo: string; path: st
     } catch (err) {
       throw new ToolError(`Error: "${path}" is not a renderable SVG (${err instanceof Error ? err.message : String(err)}).`);
     }
-    if (r.png.length > max) throw new ToolError(`Error: the PNG rendering of "${path}" is ${r.png.length} bytes, over the image cap of ${max} bytes.`);
     return {
       data: r.png.toString('base64'),
       mimeType: 'image/png',

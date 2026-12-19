@@ -85,7 +85,7 @@ backend.
 | 2 | `commitSha` | `/<name>/commits/<ref>`, `accept: application/vnd.github.sha` | GitHub commit sha (40 hex); 404/422 = ref unknown |
 | 3 | `syncCommit` | `/<name>/git/commits/<sha>` | root tree sha; if that tree object is already in the mirror, skip to step 7 |
 | 4 | `syncTree` | `/<name>/git/trees/<tree>?recursive=1` | entries grouped per tree. GitHub `truncated: true` (or a module-truncated answer) falls back to `/<name>/git/trees/<sha>` per subtree, skipping subtrees the mirror already has |
-| 5 | blobs | `/<name>/git/blobs/<sha>`, `accept: application/vnd.github.raw+json` | only blobs missing from the mirror (`cat-file --batch-check`), 4 at a time; `hash-object -w --stdin` and the id must equal the sha. When `http` returns `truncated: true` (>11 MiB), falls back to `http-stream` up to 64 MiB (mirroring large text/JSON files such as >11 MiB `.xcstrings`); blobs exceeding 64 MiB stay absent and are named (`too large to mirror`). Already-mirrored trees with previously absent blobs self-heal on-demand via `fetchMissingBlob` on read. Submodule entries (`commit`) are not fetched |
+| 5 | blobs | `/<name>/git/blobs/<sha>`, `accept: application/vnd.github.raw+json` | only blobs missing from the mirror (`cat-file --batch-check`), 4 at a time; `hash-object -w --stdin` and the id must equal the sha. When `http` returns `truncated: true` (>11 MiB), falls back to `http-stream` up to the in-memory ceiling `MEMORY_READ_MAX_BYTES` (100 MiB, `src/utils/limits.ts`); larger blobs stay absent and are named (`too large to mirror`). Already-mirrored trees with previously absent blobs self-heal on-demand via `fetchMissingBlob` on read. Submodule entries (`commit`) are not fetched |
 | 6 | trees | | `mktree -z --missing` bottom-up for every missing tree; each id must equal GitHub's tree sha, the root included |
 | 7 | commit | | `commit-tree --no-gpg-sign` with fixed author/committer/date and message `GitHub commit <sha>`: deterministic local snapshot commit, no parents (no history) |
 | 8 | refs | | default branch: `update-ref refs/heads/<branch>` and `symbolic-ref HEAD`. Other refs (tags, branches, GitHub shas): steps 2, 3, 7 on every tool call that names them (`resolveModuleRef`); trees already in the mirror are not fetched again |
@@ -147,8 +147,9 @@ loopback and at the public URL).
 | wrong-target access | path with a `..` segment, absolute path, ref starting with `-`, glob with pathspec magic (leading `:`) refused; git always gets argument arrays, `--end-of-options` / `--`, and tree-ish `<sha>:<path>` |
 | secret exposure | secret path patterns (any path segment, case-insensitive): `.env`, `.env.*`, `*.pem`, `*.key`, `*secret*`, `id_rsa*`, `id_ed25519*`, `*.p12`, `*.pfx`, `credentials.json`, plus `REPOPEEK_SECRET_PATTERNS`. Absent from list_files, grep hits, and compare_commits (numstat read with `-z` NUL-separated unquoted paths and diff invoked with `:(literal)<kept>` plus `:(exclude,literal)<secret>` pathspecs so neither crafted filenames like `*`/`:...` nor file-to-directory transitions like `config` -> `config/.env` can widen the diff past the secret filter), refused by read_file/read_files and as a list/grep/compare path |
 | secret exposure | GitHub token only via env for clone/fetch and the REST `Authorization` header (github mode), never in argv, URL or tool output; OAuth store encrypted |
-| secret exposure | `read_image`: the same path checks and secret-path refusal as `read_file`; size cap `REPOPEEK_IMAGE_MAX_BYTES` (source and rendered PNG); SVG is rendered in WebAssembly with no filesystem or network, so `<image href>` to a local path or URL is never loaded |
-| resource exhaustion (server memory) | `read_image` SVG render scaled so the longer side is at most 2048 px whatever size the SVG declares |
+| secret exposure | `read_image`: the same path checks and secret-path refusal as `read_file`; SVG is rendered in WebAssembly with no filesystem or network, so `<image href>` to a local path or URL is never loaded |
+| data loss (an out-of-memory restart drops every caller's in-flight work, INC-OOM 2026-11-10) | one ceiling per in-memory read, `MEMORY_READ_MAX_BYTES` = 100 MiB (BellTeam message-assets `MAX_IMAGE_BYTES`, `src/utils/limits.ts`): git output buffer, `http-stream` blob body, and a `cat-file -s` check in `readBlob` that refuses that one file with a plain message; nothing is truncated |
+| data loss (same) | `read_image` SVG render scaled so the longer side is at most 2048 px whatever size the SVG declares (a scale, never a refusal) |
 | wrong-target access | REST calls use fixed paths built from the allowlisted repo and a 40-hex sha; module mode stays under the item base `/repos/<owner>/` |
 | secret exposure | module mode: RepoPeek never holds the PAT; the auth module adds it to each GET and scrubs it from answers |
 | wrong-target access | module mode: repo name and on-demand ref checked before they become a module path (no `..`, no `.` segment); the module enforces the item's base prefix and GET |
@@ -172,7 +173,6 @@ loopback and at the public URL).
 | `REPOPEEK_GREP_MAX_RESULTS` | `50` | grep default hit cap |
 | `REPOPEEK_GREP_MAX_RESULTS_LIMIT` | `500` | hard max for the `max_results` argument |
 | `REPOPEEK_GREP_LINE_MAX_CHARS` | `300` | grep line trim |
-| `REPOPEEK_IMAGE_MAX_BYTES` | `4194304` | read_image cap on the stored file and on the PNG rendering of an SVG |
 | `REPOPEEK_TOKEN_SHA256` | required | SHA-256 hex of the shared Bearer token |
 | `REPOPEEK_PUBLIC_URL` | `http://localhost:<PORT>` | public origin advertised in OAuth metadata |
 | `REPOPEEK_ACCESS_TEAM_DOMAIN`, `REPOPEEK_ACCESS_AUD`, `REPOPEEK_ACCESS_EMAILS` | unset | Cloudflare Access gate on `/authorize` (first two together; emails optional allow-list) |

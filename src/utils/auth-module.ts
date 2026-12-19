@@ -5,6 +5,7 @@
  */
 
 import { connect } from 'node:net';
+import { MEMORY_READ_MAX_BYTES } from './limits.js';
 
 export type AuthRequest =
   | { op: 'wrap' | 'unwrap'; name: string; data: string; aad?: string }
@@ -92,7 +93,7 @@ export async function moduleGet(
   return { status: res.status, body: Buffer.from(res.body, 'base64'), truncated: res.truncated === true };
 }
 
-const DEFAULT_STREAM_MAX_BYTES = 64 * 1024 * 1024;
+const DEFAULT_STREAM_MAX_BYTES = MEMORY_READ_MAX_BYTES;
 
 /**
  * Streaming GET through the module's `http-stream` op for blobs larger than the ~11 MiB `http` op cap

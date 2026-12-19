@@ -169,7 +169,7 @@ async function fetchSingleBlob(r: ModuleRepo, sha: string): Promise<boolean> {
   const path = `/git/blobs/${sha}`;
   let res = await get(r, path, 'application/vnd.github.raw+json');
   if (res.truncated && r.socket) {
-    // Fall back to `http-stream` (up to 64 MiB) for large text/JSON blobs (e.g. >11 MiB .xcstrings).
+    // Fall back to `http-stream` (up to the in-memory ceiling, utils/limits.ts) for blobs over the `http` op answer.
     const streamed = await moduleGetStream(r.socket, r.item, apiPath(r, path), 'application/vnd.github.raw+json').catch(() => undefined);
     if (!streamed || streamed.truncated) return false;
     res = streamed;
