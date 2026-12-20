@@ -1,8 +1,8 @@
 # RepoPeek tool contract
 
 Ten read-only tools. Every result, including errors, is one or more `{"type": "text"}` content blocks; errors set
-`isError: true`. The one exception is a successful `read_image`: one text block followed by one `{"type": "image"}`
-block. No result ever contains a resource or embedded resource.
+`isError: true`. The one exception is a successful `read_image`: alternating text and `{"type": "image"}`
+blocks (one pair for `path`, or one pair per succeeding item for `paths`). No result ever contains a resource or embedded resource.
 
 Common arguments:
 
@@ -67,8 +67,8 @@ Truncated: `[truncated: showing 500 of 3012 entries, shallowest first; pass path
 ## read_file(repo, path, ref?, start_line?, end_line?)
 
 `git cat-file blob <sha>:<path>` (same bytes as `git show <sha>:<path>`, without textconv). Lines are 1-based
-(`start_line` default 1, `end_line` default last line). Cap `REPOPEEK_READ_MAX_CHARS` (40000) over the numbered
-output; whole lines only (a single line longer than the cap is cut).
+(`start_line` default 1, `end_line` default last line). No default character truncation cap; bounded only by the
+100 MiB in-memory ceiling (`MEMORY_READ_MAX_BYTES`, refused before reading if larger).
 
 ```
 kitepon/BellTeam@main (1a2b3c4) README.md lines 1-2 of 2
@@ -76,17 +76,17 @@ kitepon/BellTeam@main (1a2b3c4) README.md lines 1-2 of 2
 2	...
 ```
 
-Truncated: `[truncated at 40000 chars: showed lines 1-850 of 2000 total lines; next start_line=851]`.
 Empty file: header with `lines 0 of 0` and `(empty file)`.
 Binary (a NUL byte in the first 8000 bytes): `kitepon/BellTeam@main (1a2b3c4) logo.png` + `[binary file, 4096 bytes; content not shown]` (not an error).
 
 ## read_files(repo, paths[], ref?, max_total_chars?)
 
-Reads each path like read_file (whole file, no line range). One text block per path. Total cap
-`REPOPEEK_READ_FILES_MAX_CHARS` (80000), argument clamped to `REPOPEEK_READ_FILES_MAX_CHARS_LIMIT`; each file also
-keeps the read_file cap. A file that hits the remaining budget gets the read_file truncation hint; files after the
-budget is spent are named in one last block: `Skipped, total cap of N chars reached; read them with read_file: a, b`. A per-file problem
-(not found, secret, invalid path) is reported in that file's block as `<path>: Error: ...` and does not fail the call;
+Reads each path (string or `{path, start_line?, end_line?}`) like read_file. One text block per path. No default
+character truncation cap; cumulative reads are bounded by the 100 MiB in-memory ceiling (`MEMORY_READ_MAX_BYTES`,
+checked before each blob is read). If `max_total_chars` is explicitly passed, a file that hits the remaining budget
+gets the truncation hint and files after the budget is spent are named in one last block:
+`Skipped, total cap of N chars reached; read them with read_file: a, b`. A per-file problem
+(not found, secret, invalid path, over ceiling) is reported in that file's block as `<path>: Error: ...` and does not fail the call;
 `isError` is set only if no file could be read.
 
 ## grep(repo, query, path?, glob?, ref?, max_results?, regex?)
@@ -165,9 +165,10 @@ statuses:
 is not `success`; `none` when nothing is reported; otherwise `green`. GitHub 404 (unknown commit or repo):
 `Error: GitHub answered 404 for ...`.
 
-## read_image(repo, path, ref?)
+## read_image(repo, path? | paths?, ref?)
 
-Reads one file like read_file (same path, secret and module-mode checks) and returns it as an image:
+Reads one image (`path`) or a batch of images (`paths[]`, mutually exclusive with `path`) like read_file (same path,
+secret and module-mode checks) and returns alternating text + image blocks:
 
 ```
 [{"type": "text", "text": "kitepon/app@main (1a2b3c4) assets/icon.png image/png 48x32 1234 bytes"},
@@ -179,5 +180,8 @@ Reads one file like read_file (same path, secret and module-mode checks) and ret
 - `*.svg` is rendered to PNG (WebAssembly renderer: no filesystem, no network, no fonts, so `<text>` is not drawn and
   `<image href>` to a local path or URL is never loaded). The longer side is capped at 2048 px. Text:
   `... icon.svg image/svg+xml 48x32 210 bytes; rendered as image/png 48x32 301 bytes`.
-- Refused: any other format (`not a PNG, JPEG, WebP or SVG image`), an SVG that does not parse (`not a renderable SVG`), a
-  file over the 100 MiB in-memory ceiling (`over the 104857600-byte in-memory ceiling`; same refusal for every file read).
+- Batch `paths[]`: resolves the commit once; per-file failures stay as `<path>: Error: ...` text blocks (`isError: true`
+  only if every path fails). Cumulative payload bytes (including rendered SVG PNG bytes) are bounded by the 100 MiB
+  in-memory ceiling (`MEMORY_READ_MAX_BYTES`, checked before reading each blob).
+- Refused: passing both `path` and `paths`, passing neither / empty `paths`, any other format (`not a PNG, JPEG, WebP or SVG image`), an SVG that does not parse (`not a renderable SVG`), or a
+  file/batch over the 100 MiB in-memory ceiling (`over the 104857600-byte in-memory ceiling`; same refusal for every file read).

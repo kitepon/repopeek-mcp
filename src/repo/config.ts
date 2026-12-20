@@ -6,9 +6,6 @@ import { resolve } from 'node:path';
 
 export type Caps = {
   listMaxEntries: number;
-  readMaxChars: number;
-  readFilesMaxChars: number;
-  readFilesMaxCharsLimit: number;
   grepMaxResults: number;
   grepMaxResultsLimit: number;
   grepLineMaxChars: number;
@@ -78,7 +75,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     }
     moduleItems.set(owner.toLowerCase(), { owner, item });
   }
-  const readFilesMaxCharsLimit = int(env, 'REPOPEEK_READ_FILES_MAX_CHARS_LIMIT', 400_000);
   const grepMaxResultsLimit = int(env, 'REPOPEEK_GREP_MAX_RESULTS_LIMIT', 500);
   return {
     allowed,
@@ -90,9 +86,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     secretPatterns: [...DEFAULT_SECRET_PATTERNS, ...list(env.REPOPEEK_SECRET_PATTERNS)].map(globToRegExp),
     caps: {
       listMaxEntries: int(env, 'REPOPEEK_LIST_MAX_ENTRIES', 500),
-      readMaxChars: int(env, 'REPOPEEK_READ_MAX_CHARS', 40_000),
-      readFilesMaxChars: Math.min(int(env, 'REPOPEEK_READ_FILES_MAX_CHARS', 80_000), readFilesMaxCharsLimit),
-      readFilesMaxCharsLimit,
       grepMaxResults: Math.min(int(env, 'REPOPEEK_GREP_MAX_RESULTS', 50), grepMaxResultsLimit),
       grepMaxResultsLimit,
       grepLineMaxChars: int(env, 'REPOPEEK_GREP_LINE_MAX_CHARS', 300),
