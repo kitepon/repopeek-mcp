@@ -71,10 +71,11 @@ async function connect(env: Record<string, string>, apiBase?: string) {
   await server.connect(a);
   const client = new Client({ name: 'test', version: '0' });
   await client.connect(b);
-  return async (name: string, args: Record<string, unknown> = {}) => {
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
     const r = (await client.callTool({ name, arguments: args })) as Result;
     return { ...r, text: r.content.filter((c) => c.type === 'text').map((c) => c.text).join('\n') };
   };
+  return Object.assign(call, { listTools: () => client.listTools() });
 }
 
 const LOCAL = { ALLOWED_REPOS: 'fix/repo', REPOPEEK_LOCAL_REPOS: `fix/repo=${work}` };
@@ -139,6 +140,50 @@ test('read_image caps huge SVG sizes, never loads external hrefs, and refuses se
 
   const traversal = await call('read_image', { repo: 'fix/repo', path: '../etc/passwd' });
   assert.equal(traversal.isError, true);
+});
+
+test('read_image supports batch paths[], optional path/paths schema, XOR validation, and partial per-file errors', async () => {
+  const call = await connect(LOCAL);
+  const { tools } = await call.listTools();
+  const schema = tools.find((t) => t.name === 'read_image')!.inputSchema;
+  assert.deepEqual(schema.required, ['repo']);
+  assert.ok(schema.properties && 'path' in schema.properties && 'paths' in schema.properties);
+
+  const batch = await call('read_image', { repo: 'fix/repo', paths: ['assets/icon.png', 'assets/photo.jpg', 'assets/icon.svg'] });
+  assert.equal(batch.isError, undefined);
+  const images = batch.content.filter((c) => c.type === 'image');
+  assert.equal(images.length, 3);
+  assert.equal(images[0]!.mimeType, 'image/png');
+  assert.equal(images[1]!.mimeType, 'image/jpeg');
+  assert.equal(images[2]!.mimeType, 'image/png');
+  assert.match(batch.text, /assets\/icon\.png image\/png 48x32/);
+  assert.match(batch.text, /assets\/photo\.jpg image\/jpeg 40x30/);
+  assert.match(batch.text, /assets\/icon\.svg image\/svg\+xml 48x32/);
+
+  // Partial failure: succeeding images returned alongside text error blocks, isError unset
+  const partial = await call('read_image', { repo: 'fix/repo', paths: ['assets/icon.png', 'assets/my-secret.png', 'assets/missing.png', 'assets/photo.jpg'] });
+  assert.equal(partial.isError, undefined);
+  assert.equal(partial.content.filter((c) => c.type === 'image').length, 2);
+  assert.match(partial.text, /assets\/my-secret\.png: Error: .*secret-file pattern/);
+  assert.match(partial.text, /assets\/missing\.png: Error: "assets\/missing\.png" not found/);
+
+  // All-failing batch: isError true, zero image blocks
+  const allFail = await call('read_image', { repo: 'fix/repo', paths: ['assets/my-secret.png', 'README.md'] });
+  assert.equal(allFail.isError, true);
+  assert.equal(allFail.content.filter((c) => c.type === 'image').length, 0);
+
+  // XOR validation
+  const both = await call('read_image', { repo: 'fix/repo', path: 'assets/icon.png', paths: ['assets/photo.jpg'] });
+  assert.equal(both.isError, true);
+  assert.match(both.text, /pass either path or paths, not both/);
+
+  const emptyPaths = await call('read_image', { repo: 'fix/repo', paths: [] });
+  assert.equal(emptyPaths.isError, true);
+  assert.match(emptyPaths.text, /paths must contain at least one image file path/);
+
+  const neither = await call('read_image', { repo: 'fix/repo' });
+  assert.equal(neither.isError, true);
+  assert.match(neither.text, /path is required/);
 });
 
 test('checksVerdict: green, failing, pending, none', () => {

@@ -1,6 +1,6 @@
 /**
  * MCP registration of the read-only tools. Every result, errors included, is type:"text" content only, except a
- * successful read_image (one text line plus one image block).
+ * successful read_image (text + image blocks).
  */
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -22,7 +22,7 @@ async function run(fn: () => Promise<string | { blocks: string[]; isError: boole
     const out = await fn();
     if (typeof out === 'string') return text([out]);
     if ('blocks' in out) return text(out.blocks, out.isError);
-    return { content: [{ type: 'text', text: out.text }, { type: 'image', data: out.data, mimeType: out.mimeType }] };
+    return { content: out.content, ...(out.isError ? { isError: true } : {}) };
   } catch (err) {
     if (err instanceof ToolError) return text([err.message], true);
     if (err instanceof GitError) return text([`Error: ${err.message}`], true);
@@ -69,7 +69,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool(
     'read_file',
     {
-      description: `Read one file with line numbers. Output is capped at ${caps.readMaxChars} chars; when truncated the last line says which start_line to read next. Binary files are reported, not shown.`,
+      description: 'Read one file with line numbers (bounded only by the 100 MiB in-memory ceiling). Optional start_line / end_line select a line range. Binary files are reported, not shown.',
       inputSchema: {
         repo,
         path: z.string().min(1, 'path is required (file path inside the repo)').describe('File path inside the repo'),
@@ -84,12 +84,12 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool(
     'read_files',
     {
-      description: `Read several files with line numbers, one text block per file (each entry may be a path string or {path, start_line?, end_line?}). Total output capped at ${caps.readFilesMaxChars} chars by default (max_total_chars up to ${caps.readFilesMaxCharsLimit}).`,
+      description: 'Read several files with line numbers, one text block per file (each entry may be a path string or {path, start_line?, end_line?}), bounded by the 100 MiB in-memory ceiling. Optional max_total_chars limits total characters returned.',
       inputSchema: {
         repo,
         paths: z.array(readFileSpec).min(1, 'paths must contain at least one file path').describe('File paths or {path, start_line?, end_line?} entries inside the repo'),
         ref,
-        max_total_chars: z.number().int().min(1).optional().describe('Total output cap'),
+        max_total_chars: z.number().int().min(1).optional().describe('Optional total character cap'),
       },
       annotations: readOnly,
     },
@@ -129,13 +129,13 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool(
     'compare_commits',
     {
-      description: 'Compare two commits, branches, or tags and return the changed file list with additions/deletions plus a capped unified diff (secret files excluded).',
+      description: 'Compare two commits, branches, or tags and return the changed file list with additions/deletions plus the unified diff (secret files excluded; bounded by the 100 MiB in-memory ceiling).',
       inputSchema: {
         repo,
         base: z.string().min(1, 'base ref or commit SHA is required').describe('Base branch, tag, or commit SHA'),
         head: z.string().min(1, 'head ref or commit SHA is required').describe('Head branch, tag, or commit SHA'),
         path: z.string().optional().describe('Optional file or directory prefix to limit the comparison'),
-        max_chars: z.number().int().min(1).optional().describe('Maximum unified diff characters to return (default 40000, max 100000)'),
+        max_chars: z.number().int().min(1).optional().describe('Optional maximum unified diff characters to return'),
       },
       annotations: readOnly,
     },
@@ -165,10 +165,11 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool(
     'read_image',
     {
-      description: `Read one PNG, JPEG, WebP or SVG file as an image with its natural width x height and byte size (SVG is rendered to PNG).`,
+      description: 'Read one or more PNG, JPEG, WebP or SVG files as images with their natural width x height and byte size (SVG is rendered to PNG). Pass either path or paths.',
       inputSchema: {
         repo,
-        path: z.string().min(1, 'path is required (image file inside the repo)').describe('Image file path inside the repo'),
+        path: z.string().optional().describe('Single image file path inside the repo (mutually exclusive with paths)'),
+        paths: z.array(z.string()).optional().describe('Batch of image file paths inside the repo (mutually exclusive with path)'),
         ref,
       },
       annotations: readOnly,

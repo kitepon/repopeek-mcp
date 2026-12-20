@@ -5,7 +5,7 @@ search GitHub repositories. Every read goes through `git` against a bare clone, 
 external auth module (module mode, optional), or an existing local repository; the working tree is never read. Pull request
 and CI metadata (`list_open_pulls`, `get_commit_checks`) come from the GitHub REST API under `/repos/<owner>/<name>/` through
 the same credential route (module mode: the auth module's `http` op; github mode: `GITHUB_TOKEN`). Every tool result is plain
-`type: "text"` content, except a successful `read_image` (one text line plus one `type: "image"` block).
+`type: "text"` content, except a successful `read_image` (text + `type: "image"` blocks for one `path` or a batch of `paths`).
 
 ### Contracted internal consumers
 - **`BellTeamMCP`** (`bellteam-mcp`): consumes `POST /mcp` (`list_repos`, `list_files`, `read_file`, `read_files`, `grep`, `resolve_ref`, `compare_commits`, `list_open_pulls`, `get_commit_checks`, `read_image`) via static Bearer auth (`auth-mediation` item `http repopeek-mcp`). RepoPeek remains standalone and never exposes write tools or internals.
@@ -24,7 +24,7 @@ the same credential route (module mode: the auth module's `http` op; github mode
 | `src/repo/git.ts` | `runGit(args, opts)` (optional stdin `input`), `spawnGit(args, opts)`, `githubCredentialEnv(token)`, `checkPath`, `checkRef`, `ToolError` | `repos.ts`, `module-sync.ts`, `tools.ts` | `git` via `execFile` / `spawn` (argument arrays, no shell) |
 | `src/repo/module-sync.ts` | `syncDefaultBranch(repo, seen)`, `resolveModuleRef(repo, ref)`, `mirroredCommit(git, sha)`, `moduleApiGet(repo, path)` (REST GET under the repo), `RepoGone` | `repos.ts` | `moduleGet`, `runGit` (`init`, `cat-file --batch-check`, `hash-object -w`, `mktree --missing`, `commit-tree`, `update-ref`, `symbolic-ref`, `log -1`) |
 | `src/repo/repos.ts` | `RepoRegistry` (`resolve`, `list`, `syncAll`, `syncModule`, `startFetchLoop`); owns the per-repo last sync failure (`SyncFailure`, in memory); `RepoSource.api(path)` (module: `moduleApiGet`; github: `fetch` to `api.github.com` with `GITHUB_TOKEN`, no redirects, 30 s; local: absent) | `http.ts`, `tools.ts` | `runGit`, `githubCredentialEnv`, `matchesAllowlist`, `syncDefaultBranch`, `resolveModuleRef`, `mirroredCommit`, `moduleApiGet`, `fetch` |
-| `src/tools/tools.ts` | `listRepos`, `listFiles`, `readFile`, `readFiles`, `grep`, `resolveRef`, `compareCommits`, `listOpenPulls`, `getCommitChecks` (each returns text), `readImage` (`{data, mimeType, text}`), `checksVerdict` | `register.ts`, tests | `RepoRegistry.resolve`, `RepoSource.resolveRef` / `fetchMissingBlob` / `refresh` (module/github mode), `runGit`, `spawnGit`, `isSecretPath`, `checkPath`, `checkRef` |
+| `src/tools/tools.ts` | `listRepos`, `listFiles`, `readFile`, `readFiles`, `grep`, `resolveRef`, `compareCommits`, `listOpenPulls`, `getCommitChecks` (each returns text), `readImage` (`{content, isError}` supporting single `path` or batch `paths[]`), `checksVerdict` | `register.ts`, tests | `RepoRegistry.resolve`, `RepoSource.resolveRef` / `fetchMissingBlob` / `refresh` (module/github mode), `runGit`, `spawnGit`, `isSecretPath`, `checkPath`, `checkRef` |
 | `src/tools/image.ts` | `rasterInfo(buf)` (PNG/JPEG/WebP mime + natural size from header bytes), `rasterizeSvg(svg, maxSide)` | `tools.ts`, tests | `@resvg/resvg-wasm` (WebAssembly: no filesystem, no network, no fonts) |
 | `src/tools/register.ts` | `registerTools(server, ctx)` | `http.ts` | `tools.ts`, MCP SDK `registerTool` |
 
@@ -46,7 +46,7 @@ inside `REPOPEEK_DATA_DIR/repos`, and the encrypted OAuth store.
 | 6 | `checkRef` / `checkPath` | ref, path, glob | refuse leading `-` refs, `..` segments, absolute paths, pathspec magic; secret-path patterns refused |
 | 7 | `runGit` / `spawnGit` | argument array | `git rev-parse --verify --end-of-options <ref>^{commit}` then `ls-tree` / `cat-file blob` / `grep` against `<sha>` or `<sha>:<path>`; never a shell, never the working tree. Module mode only: a ref the mirror does not know goes to `RepoSource.resolveRef` (module sync, on-demand ref) before "ref not found" |
 | 8 | `tools.ts` formatter | git output | secret paths and vendor dirs filtered, `list_files` `glob` filter applied before entry cap, `read_files` per-file line ranges applied, `grep` optional `context` (0-20) reads 1 blob per matched file with merged windows (`N:` match / `N-` context, indentation preserved, 40k cap; 0/omitted byte-identical), caps applied, line numbers added, binary detected, truncation hint appended. Module mode: header names the mirrored GitHub commit; a default-branch read after a failed sync starts with the stale warning; blobs absent from the mirror are named (`too large to mirror`) |
-| 9 | response | text | `content: [{type: "text", text}]` (several text blocks for `read_files`); `read_image` success: `[{type: "text"}, {type: "image", data, mimeType}]` (PNG/JPEG/WebP as stored, SVG rendered to PNG with the longer side capped at 2048 px); never resource / embedded resource |
+| 9 | response | text | `content: [{type: "text", text}]` (several text blocks for `read_files`); `read_image` success: alternating `{type: "text"}` and `{type: "image", data, mimeType}` blocks for one `path` or a batch of `paths` (PNG/JPEG/WebP as stored, SVG rendered to PNG with the longer side capped at 2048 px; cumulative bytes bounded by `MEMORY_READ_MAX_BYTES`); never resource / embedded resource |
 
 ### GitHub metadata request (`list_open_pulls`, `get_commit_checks`)
 
@@ -148,7 +148,7 @@ loopback and at the public URL).
 | secret exposure | secret path patterns (any path segment, case-insensitive): `.env`, `.env.*`, `*.pem`, `*.key`, `*secret*`, `id_rsa*`, `id_ed25519*`, `*.p12`, `*.pfx`, `credentials.json`, plus `REPOPEEK_SECRET_PATTERNS`. Absent from list_files, grep hits, and compare_commits (numstat read with `-z` NUL-separated unquoted paths and diff invoked with `:(literal)<kept>` plus `:(exclude,literal)<secret>` pathspecs so neither crafted filenames like `*`/`:...` nor file-to-directory transitions like `config` -> `config/.env` can widen the diff past the secret filter), refused by read_file/read_files and as a list/grep/compare path |
 | secret exposure | GitHub token only via env for clone/fetch and the REST `Authorization` header (github mode), never in argv, URL or tool output; OAuth store encrypted |
 | secret exposure | `read_image`: the same path checks and secret-path refusal as `read_file`; SVG is rendered in WebAssembly with no filesystem or network, so `<image href>` to a local path or URL is never loaded |
-| data loss (an out-of-memory restart drops every caller's in-flight work, INC-OOM 2026-11-10) | one ceiling per in-memory read, `MEMORY_READ_MAX_BYTES` = 100 MiB (BellTeam message-assets `MAX_IMAGE_BYTES`, `src/utils/limits.ts`): git output buffer, `http-stream` blob body, and a `cat-file -s` check in `readBlob` that refuses that one file with a plain message; nothing is truncated |
+| data loss (an out-of-memory restart drops every caller's in-flight work, INC-OOM 2026-11-10) | one ceiling per in-memory read, `MEMORY_READ_MAX_BYTES` = 100 MiB (BellTeam message-assets `MAX_IMAGE_BYTES`, `src/utils/limits.ts`): git output buffer (`compare_commits` maps `ERR_CHILD_PROCESS_STDIO_MAXBUFFER` to a plain `ToolError`), `http-stream` blob body, pre-allocation `cat-file -s` check in `readBlob` (with remaining-budget accounting across `read_files` and `read_image(paths)` including rendered SVG PNG bytes); nothing is silently truncated |
 | data loss (same) | `read_image` SVG render scaled so the longer side is at most 2048 px whatever size the SVG declares (a scale, never a refusal) |
 | wrong-target access | REST calls use fixed paths built from the allowlisted repo and a 40-hex sha; module mode stays under the item base `/repos/<owner>/` |
 | secret exposure | module mode: RepoPeek never holds the PAT; the auth module adds it to each GET and scrubs it from answers |
@@ -167,9 +167,6 @@ loopback and at the public URL).
 | `REPOPEEK_FETCH_INTERVAL_SEC` | `300` | github fetch and module re-sync period; `0` disables the loop |
 | `REPOPEEK_SECRET_PATTERNS` | empty | extra comma-separated secret patterns (`*` and `?` wildcards) |
 | `REPOPEEK_LIST_MAX_ENTRIES` | `500` | list_files entry cap |
-| `REPOPEEK_READ_MAX_CHARS` | `40000` | read_file output cap |
-| `REPOPEEK_READ_FILES_MAX_CHARS` | `80000` | read_files default total cap |
-| `REPOPEEK_READ_FILES_MAX_CHARS_LIMIT` | `400000` | hard max for the `max_total_chars` argument |
 | `REPOPEEK_GREP_MAX_RESULTS` | `50` | grep default hit cap |
 | `REPOPEEK_GREP_MAX_RESULTS_LIMIT` | `500` | hard max for the `max_results` argument |
 | `REPOPEEK_GREP_LINE_MAX_CHARS` | `300` | grep line trim |

@@ -36,6 +36,7 @@ const files: Record<string, string | Buffer> = {
   'src/deep/b.ts': 'needle deep\n',
   'src/[id]/page.ts': 'needle bracket\n',
   'long.txt': `needle ${'x'.repeat(1000)}\n`,
+  'large.txt': Array.from({ length: 1200 }, (_, i) => `row-${String(i + 1).padStart(4, '0')} ${'a'.repeat(40)}`).join('\n') + '\n',
   'big.txt': Array.from({ length: 2000 }, (_, i) => `line ${i + 1}`).join('\n') + '\n',
   'bin.dat': Buffer.from([0x89, 0x50, 0x00, 0x01, 0x6e, 0x65, 0x65, 0x64, 0x6c, 0x65]),
   '.env': 'TOKEN=needle\n',
@@ -200,17 +201,19 @@ test('".." / absolute path / "-ref" / pathspec magic are rejected', async () => 
   assert.match((await call('read_file', { repo: 'fix/repo', path: 'README.md', ref: 'v1' })).text, /^fix\/repo@v1 /);
 });
 
-test('caps and truncation hints', async () => {
+test('caps, explicit max_total_chars, and full untruncated reads over 40k chars', async () => {
   const { call } = await connect({
-    ...LOCAL, REPOPEEK_READ_MAX_CHARS: '100', REPOPEEK_LIST_MAX_ENTRIES: '4', REPOPEEK_GREP_MAX_RESULTS_LIMIT: '3',
-    REPOPEEK_GREP_LINE_MAX_CHARS: '20', REPOPEEK_READ_FILES_MAX_CHARS: '150',
+    ...LOCAL, REPOPEEK_LIST_MAX_ENTRIES: '4', REPOPEEK_GREP_MAX_RESULTS_LIMIT: '3',
+    REPOPEEK_GREP_LINE_MAX_CHARS: '20',
   });
-  const read = await call('read_file', { repo: 'fix/repo', path: 'big.txt' });
-  assert.match(read.text, /\[truncated at 100 chars: showed lines 1-10 of 2000 total lines; next start_line=11\]$/);
+  // read_file returns >40k chars untruncated (bounded only by the 100 MiB in-memory ceiling)
+  const full = await call('read_file', { repo: 'fix/repo', path: 'large.txt' });
+  assert.equal(full.isError, undefined);
+  assert.ok(full.text.length > 50_000, `expected >50k chars, got ${full.text.length}`);
+  assert.match(full.text, /large\.txt lines 1-1200 of 1200/);
+  assert.ok(!full.text.includes('[truncated at'));
   const next = await call('read_file', { repo: 'fix/repo', path: 'big.txt', start_line: 11, end_line: 12 });
   assert.match(next.text, /lines 11-12 of 2000\n11\tline 11\n12\tline 12$/);
-  const long = await call('read_file', { repo: 'fix/repo', path: 'long.txt' });
-  assert.match(long.text, /\(line 1 cut\); next start_line=2\]$/);
   const list = await call('list_files', { repo: 'fix/repo' });
   assert.match(list.text, /entries=4\n/);
   assert.match(list.text, /\[truncated: showing 4 of \d+ entries, shallowest first; pass path, glob, or max_depth to narrow\]$/);
@@ -222,7 +225,12 @@ test('caps and truncation hints', async () => {
   assert.match(grep.text, /\[stopped at max_results=3; narrow with path or glob, or raise max_results \(hard max 3\)\]$/);
   const trimmed = await call('grep', { repo: 'fix/repo', query: 'xxxx', path: 'long.txt' });
   assert.match(trimmed.text, /^long\.txt:1: needle x{13}\.\.\.$/m);
-  const many = await call('read_files', { repo: 'fix/repo', paths: ['README.md', 'big.txt', 'src/a.ts', 'src/deep/b.ts'] });
+  // read_files returns >80k chars untruncated by default, and still honors explicit max_total_chars
+  const fullMany = await call('read_files', { repo: 'fix/repo', paths: ['large.txt', 'big.txt'] });
+  assert.equal(fullMany.isError, undefined);
+  assert.equal(fullMany.content.length, 2);
+  assert.ok(fullMany.text.length > 80_000);
+  const many = await call('read_files', { repo: 'fix/repo', paths: ['README.md', 'big.txt', 'src/a.ts', 'src/deep/b.ts'], max_total_chars: 150 });
   assert.match(many.content[1]!.text!, /next start_line=/);
   assert.match(many.content.at(-1)!.text!, /^Skipped, total cap of 150 chars reached; read them with read_file: /);
 });
@@ -260,9 +268,9 @@ test('A5: grep context merges windows, preserves indentation, and keeps context=
   assert.equal(ctx.isError, undefined);
   assert.match(ctx.text, /=== src\/indented\.ts ===/);
   // Lines 3 and 5 with context=1 merge into one contiguous window 2..6 with indentation preserved
-  assert.match(ctx.text, /2-   let x1 = 1;\n3:     const match1 = "ctx-needle";\n4-   let x2 = 2;\n5:     const match2 = "ctx-needle";\n6-   let x3 = 3;/);
+  assert.match(ctx.text, /2- {3}let x1 = 1;\n3: {5}const match1 = "ctx-needle";\n4- {3}let x2 = 2;\n5: {5}const match2 = "ctx-needle";\n6- {3}let x3 = 3;/);
   // Line 10 is non-adjacent -> separated by --
-  assert.match(ctx.text, /\n--\n9-   let x6 = 6;\n10:     const match3 = "ctx-needle";\n11-   return x6;/);
+  assert.match(ctx.text, /\n--\n9- {3}let x6 = 6;\n10: {5}const match3 = "ctx-needle";\n11- {3}return x6;/);
 });
 
 test('B8: list_files glob filters before cap, read_files supports line ranges, and missing params error clearly', async () => {
@@ -323,7 +331,16 @@ test('W1-5: resolve_ref returns exact 40-char SHA + timestamp and compare_commit
   assert.ok(!cmp.text.includes('.env') && !cmp.text.includes('changed-secret'), 'compare_commits must exclude secrets');
 
   const capped = await call('compare_commits', { repo: 'fix/repo', base: 'HEAD~1', head: 'HEAD', max_chars: 40 });
-  assert.match(capped.text, /\[truncated diff at 40 chars/);
+  assert.match(capped.text, /\[truncated diff at 40 chars of \d+ total; pass path or higher max_chars\]$/);
+
+  // Full diff >100k chars returns untruncated by default (no 40k/100k cap)
+  writeFileSync(join(work, 'big-diff.txt'), Array.from({ length: 2500 }, (_, i) => `diff-line-${i} ${'z'.repeat(45)}`).join('\n') + '\n');
+  git(work, 'add', 'big-diff.txt');
+  git(work, 'commit', '-qm', 'add large diff file');
+  const fullDiff = await call('compare_commits', { repo: 'fix/repo', base: 'HEAD~1', head: 'HEAD' });
+  assert.equal(fullDiff.isError, undefined);
+  assert.ok(fullDiff.text.length > 120_000, `expected >120k diff chars, got ${fullDiff.text.length}`);
+  assert.ok(!fullDiff.text.includes('[truncated diff'));
 });
 
 test('SEC-250: compare_commits treats crafted filenames (* and non-ASCII) literally so secret files are never widened into diff', async () => {

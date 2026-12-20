@@ -29,7 +29,7 @@ Built and maintained by [Quo](https://x.com/QLyun35332) at [kitepon.dev](https:/
 ## Why RepoPeek?
 
 1. **Blast-radius isolation:** Most AI sessions only need to read code. RepoPeek has **zero write tools**, reads only from bare `git` objects (never a working tree, never a shell), and denies every repository unless explicitly listed in `ALLOWED_REPOS`.
-2. **Plain-text connector reliability:** Every tool result — errors included — is plain `type: "text"` content, except `read_image`, which adds one `type: "image"` block (PNG/JPEG/WebP, SVG rendered to PNG). Web connectors such as Gemini's custom MCP connector (which drop file bodies returned as MCP `resource` blocks) receive complete file contents reliably.
+2. **Plain-text connector reliability:** Every tool result — errors included — is plain `type: "text"` content, except `read_image`, which returns `type: "image"` block(s) (PNG/JPEG/WebP, SVG rendered to PNG; single `path` or batch `paths[]`). Web connectors such as Gemini's custom MCP connector (which drop file bodies returned as MCP `resource` blocks) receive complete file contents reliably.
 
 ### Official GitHub MCP vs. RepoPeek + RepoPatch
 
@@ -39,7 +39,7 @@ Built and maintained by [Quo](https://x.com/QLyun35332) at [kitepon.dev](https:/
 | Read / write token split | Shared token | **Strictly separated** (read-only PAT vs. write-scoped PAT) |
 | Large-file edits | Full-file `push_files` / `create_or_update_file` (truncates on LLM output limits) | **Server-side diff patching** (`old_text -> new_text`, atomic 1-commit push) |
 | Default-branch & force-push safety | Relies on prompt discipline / repo rules | **Hard-refused in server** (`main`/`master`/`default_branch`, `force: false`, secret-path blocks) |
-| Plain-text web connectors (Gemini, etc.) | Mixed `resource` / JSON blocks | **Plain `type: "text"`** results (one image block only from `read_image`) |
+| Plain-text web connectors (Gemini, etc.) | Mixed `resource` / JSON blocks | **Plain `type: "text"`** results (image blocks only from `read_image`) |
 
 ### How the pair fits together
 
@@ -58,15 +58,20 @@ flowchart LR
 
 ---
 
-## Tools (5 read-only)
+## Tools (10 read-only)
 
 | Tool | Purpose |
 |---|---|
 | `list_repos` | List repositories allowed by `ALLOWED_REPOS` with their default branch |
 | `list_files` | Recursively list files and directories (secret files and vendor dirs omitted) |
-| `read_file` | Read a file with line numbers and `start_line` / `end_line` pagination |
-| `read_files` | Read multiple files in one call with a total character cap |
-| `grep` | Search file contents (`git grep`, fixed string or extended regex, optional glob) |
+| `read_file` | Read a file with line numbers and optional `start_line` / `end_line` (100 MiB in-memory ceiling) |
+| `read_files` | Read multiple files in one call (optional `max_total_chars`; 100 MiB in-memory ceiling) |
+| `grep` | Search file contents (`git grep`, fixed string or extended regex, optional glob/context) |
+| `resolve_ref` | Resolve a branch, tag, or commit ref to its exact 40-char SHA and committer timestamp |
+| `compare_commits` | Compare two commits/refs with file stats and unified diff (secrets excluded; 100 MiB ceiling) |
+| `list_open_pulls` | List open GitHub pull requests for a repository |
+| `get_commit_checks` | Report GitHub check runs, commit statuses, and overall verdict for one 40-char SHA |
+| `read_image` | Read one (`path`) or multiple (`paths[]`) PNG/JPEG/WebP/SVG images (SVG rendered to PNG) |
 
 ### Example tool call (`grep` -> `read_file`)
 
@@ -169,9 +174,6 @@ npm start   # http://0.0.0.0:39230/mcp
 | `REPOPEEK_WRAP_KEY_NAME` | unset | Auth-module wrap key name |
 | `REPOPEEK_MODULE_ITEMS` | empty | Comma-separated `owner=item` for auth-module mode |
 | `REPOPEEK_LIST_MAX_ENTRIES` | `500` | `list_files` entry cap |
-| `REPOPEEK_READ_MAX_CHARS` | `40000` | `read_file` output cap |
-| `REPOPEEK_READ_FILES_MAX_CHARS` | `80000` | `read_files` default total cap |
-| `REPOPEEK_READ_FILES_MAX_CHARS_LIMIT` | `400000` | Hard max for `max_total_chars` |
 | `REPOPEEK_GREP_MAX_RESULTS` | `50` | `grep` default hit cap |
 | `REPOPEEK_GREP_MAX_RESULTS_LIMIT` | `500` | Hard max for `max_results` |
 | `REPOPEEK_GREP_LINE_MAX_CHARS` | `300` | `grep` line trim |

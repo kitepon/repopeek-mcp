@@ -1,5 +1,5 @@
 /**
- * The read-only tools. Each returns plain text except read_image (one image plus its text line); expected failures throw
+ * The read-only tools. Each returns plain text except read_image (text + image blocks); expected failures throw
  * ToolError with the user-facing text.
  */
 
@@ -147,7 +147,7 @@ export async function listFiles(
 }
 
 /** The bytes of a file at a commit (secret check is the caller's); module mode fetches a blob the mirror lacks. */
-async function readBlob(src: RepoSource, c: Commit, path: string): Promise<Buffer> {
+async function readBlob(src: RepoSource, c: Commit, path: string, maxBytes = MEMORY_READ_MAX_BYTES): Promise<Buffer> {
   let type = await objectType(src, c, path);
   if (!type) throw notFound(path, c);
   if (type === 'tree') throw new ToolError(`Error: "${path || '/'}" is a directory; use list_files.`);
@@ -160,8 +160,13 @@ async function readBlob(src: RepoSource, c: Commit, path: string): Promise<Buffe
   if (type === 'missing') throw tooLarge(path, c);
   if (type !== 'blob') throw notFound(path, c);
   const size = Number((await runGit([...src.git, 'cat-file', '-s', `${c.sha}:${path}`])).toString('utf8').trim());
-  if (size > MEMORY_READ_MAX_BYTES) {
-    throw new ToolError(`Error: "${path}" at ${c.at} is ${size} bytes, over the ${MEMORY_READ_MAX_BYTES}-byte in-memory ceiling, so it cannot be read here.`);
+  if (size > maxBytes) {
+    if (maxBytes === MEMORY_READ_MAX_BYTES) {
+      throw new ToolError(`Error: "${path}" at ${c.at} is ${size} bytes, over the ${MEMORY_READ_MAX_BYTES}-byte in-memory ceiling, so it cannot be read here.`);
+    }
+    throw new ToolError(
+      `Error: "${path}" at ${c.at} is ${size} bytes, which would exceed the ${MEMORY_READ_MAX_BYTES}-byte in-memory ceiling for this call (${maxBytes} bytes remaining).`
+    );
   }
   return runGit([...src.git, 'cat-file', 'blob', `${c.sha}:${path}`]);
 }
@@ -171,20 +176,25 @@ async function renderFile(
   src: RepoSource,
   c: Commit,
   rawPath: string,
-  cap: number,
-  range: { start_line?: number; end_line?: number } = {}
-): Promise<string> {
+  cap: number | undefined,
+  range: { start_line?: number; end_line?: number } = {},
+  maxBytes = MEMORY_READ_MAX_BYTES
+): Promise<{ text: string; bytes: number }> {
   const path = checkPath(rawPath);
   refuseSecret(ctx.cfg, path);
-  const data = await readBlob(src, c, path);
+  const data = await readBlob(src, c, path, maxBytes);
   if (data.subarray(0, 8000).includes(0)) {
-    return `${c.header} ${path}\n[binary file, ${data.length} bytes; content not shown]`;
+    const text = `${c.header} ${path}\n[binary file, ${data.length} bytes; content not shown]`;
+    return { text, bytes: Buffer.byteLength(text, 'utf8') };
   }
   const text = data.toString('utf8');
   const lines = text === '' ? [] : text.split('\n');
   if (text.endsWith('\n')) lines.pop();
   const total = lines.length;
-  if (!total) return `${c.header} ${path} lines 0 of 0\n(empty file)`;
+  if (!total) {
+    const empty = `${c.header} ${path} lines 0 of 0\n(empty file)`;
+    return { text: empty, bytes: Buffer.byteLength(empty, 'utf8') };
+  }
   const start = range.start_line ?? 1;
   if (start > total) throw new ToolError(`Error: start_line ${start} is past the end of the file (${total} lines).`);
   if (range.end_line !== undefined && range.end_line < start) throw new ToolError('Error: end_line must be >= start_line.');
@@ -195,7 +205,7 @@ async function renderFile(
   let cut = false;
   for (let n = start; n <= end; n++) {
     const line = `${n}\t${lines[n - 1]!.replace(/\r$/, '')}`;
-    if (used + line.length + 1 > cap) {
+    if (cap !== undefined && used + line.length + 1 > cap) {
       if (!body.length) {
         body.push(line.slice(0, cap));
         last = n;
@@ -208,12 +218,13 @@ async function renderFile(
     last = n;
   }
   const out = [`${c.header} ${path} lines ${start}-${last} of ${total}`, ...body];
-  if (last < end || cut) {
+  if (cap !== undefined && (last < end || cut)) {
     out.push(
       `[truncated at ${cap} chars: showed lines ${start}-${last} of ${total} total lines${cut ? ` (line ${last} cut)` : ''}; next start_line=${last + 1}]`
     );
   }
-  return out.join('\n');
+  const rendered = out.join('\n');
+  return { text: rendered, bytes: Math.max(data.length, Buffer.byteLength(rendered, 'utf8')) };
 }
 
 export async function readFile(
@@ -223,7 +234,7 @@ export async function readFile(
   refuseSecret(ctx.cfg, checkPath(args.path));
   const src = await ctx.registry.resolve(args.repo);
   const c = await resolveCommit(src, args.ref);
-  return renderFile(ctx, src, c, args.path, ctx.cfg.caps.readMaxChars, args);
+  return (await renderFile(ctx, src, c, args.path, undefined, args)).text;
 }
 
 export type ReadFileSpec = string | { path: string; start_line?: number; end_line?: number };
@@ -235,31 +246,33 @@ export async function readFiles(
 ): Promise<{ blocks: string[]; isError: boolean }> {
   const src = await ctx.registry.resolve(args.repo);
   const c = await resolveCommit(src, args.ref);
-  const caps = ctx.cfg.caps;
-  const total = clamp(args.max_total_chars, caps.readFilesMaxChars, caps.readFilesMaxCharsLimit);
-  let remaining = total;
+  const totalChars = args.max_total_chars;
+  let remainingChars = totalChars;
+  let remainingBytes = MEMORY_READ_MAX_BYTES;
   let failures = 0;
   const blocks: string[] = [];
   const skipped: string[] = [];
   for (const raw of args.paths) {
     const spec = typeof raw === 'string' ? { path: raw } : raw;
-    if (remaining <= 0) {
+    if (remainingChars !== undefined && remainingChars <= 0) {
       skipped.push(spec.path);
       continue;
     }
     let block: string;
     try {
-      block = await renderFile(ctx, src, c, spec.path, Math.min(caps.readMaxChars, remaining), spec);
+      const res = await renderFile(ctx, src, c, spec.path, remainingChars, spec, remainingBytes);
+      block = res.text;
+      remainingBytes = Math.max(0, remainingBytes - res.bytes);
     } catch (err) {
       if (!(err instanceof ToolError || err instanceof GitError)) throw err;
       failures++;
       block = `${spec.path}: ${err instanceof GitError ? `Error: ${err.message}` : err.message}`;
     }
-    remaining -= block.length;
+    if (remainingChars !== undefined) remainingChars -= block.length;
     blocks.push(block);
   }
-  if (skipped.length) {
-    blocks.push(`Skipped, total cap of ${total} chars reached; read them with read_file: ${skipped.join(', ')}`);
+  if (skipped.length && totalChars !== undefined) {
+    blocks.push(`Skipped, total cap of ${totalChars} chars reached; read them with read_file: ${skipped.join(', ')}`);
   }
   return { blocks, isError: failures === args.paths.length };
 }
@@ -470,10 +483,7 @@ export async function resolveRef(
   return lines.join('\n');
 }
 
-const COMPARE_DEFAULT_MAX_CHARS = 40_000;
-const COMPARE_HARD_MAX_CHARS = 100_000;
-
-/** W1-5: Compare two refs/commits returning changed file stats and a capped unified diff (secrets excluded). */
+/** W1-5: Compare two refs/commits returning changed file stats and unified diff (secrets excluded). */
 export async function compareCommits(
   ctx: ToolContext,
   args: { repo: string; base: string; head: string; path?: string; max_chars?: number }
@@ -523,7 +533,6 @@ export async function compareCommits(
   }
   lines.push(...files.map((f) => (f.added === '-' ? `binary ${f.file}` : `+${f.added}/-${f.deleted} ${f.file}`)));
 
-  const cap = clamp(args.max_chars, COMPARE_DEFAULT_MAX_CHARS, COMPARE_HARD_MAX_CHARS);
   const diffRaw = (
     await runGit([
       ...src.git,
@@ -536,10 +545,17 @@ export async function compareCommits(
       '--',
       ...files.map((f) => `:(literal)${f.file}`),
       ...excluded.map((f) => `:(exclude,literal)${f}`),
-    ])
+    ]).catch((err) => {
+      if (err instanceof GitError && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+        throw new ToolError(
+          `Error: diff for ${src.name} exceeds the ${MEMORY_READ_MAX_BYTES}-byte in-memory ceiling; narrow with path or pass max_chars.`
+        );
+      }
+      throw err;
+    })
   ).toString('utf8');
-  if (diffRaw.length > cap) {
-    lines.push('', diffRaw.slice(0, cap), `[truncated diff at ${cap} chars of ${diffRaw.length} total; pass path or higher max_chars up to ${COMPARE_HARD_MAX_CHARS}]`);
+  if (args.max_chars !== undefined && diffRaw.length > args.max_chars) {
+    lines.push('', diffRaw.slice(0, args.max_chars), `[truncated diff at ${args.max_chars} chars of ${diffRaw.length} total; pass path or higher max_chars]`);
   } else if (diffRaw.trim()) {
     lines.push('', diffRaw.trimEnd());
   }
@@ -639,19 +655,28 @@ export async function getCommitChecks(ctx: ToolContext, args: { repo: string; sh
 
 const IMAGE_MAX_SIDE = 2048;
 
-export type ImageResult = { data: string; mimeType: string; text: string };
+export type ImageContentBlock = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
+export type ImageResult = { content: ImageContentBlock[]; isError: boolean };
 
-/** W2-1: one PNG, JPEG, WebP or SVG file as an image (SVG rendered to PNG) with natural size and bytes. */
-export async function readImage(ctx: ToolContext, args: { repo: string; path: string; ref?: string }): Promise<ImageResult> {
-  const path = checkPath(args.path);
+async function readOneImage(
+  ctx: ToolContext,
+  src: RepoSource,
+  c: Commit,
+  rawPath: string,
+  maxBytes: number
+): Promise<{ data: string; mimeType: string; text: string; bytes: number }> {
+  const path = checkPath(rawPath);
   if (!path) throw new ToolError('Error: path is required (image file inside the repo).');
   refuseSecret(ctx.cfg, path);
-  const src = await ctx.registry.resolve(args.repo);
-  const c = await resolveCommit(src, args.ref);
-  const data = await readBlob(src, c, path);
+  const data = await readBlob(src, c, path, maxBytes);
   const info = rasterInfo(data);
   if (info) {
-    return { data: data.toString('base64'), mimeType: info.mime, text: `${c.header} ${path} ${info.mime} ${info.width}x${info.height} ${data.length} bytes` };
+    return {
+      data: data.toString('base64'),
+      mimeType: info.mime,
+      text: `${c.header} ${path} ${info.mime} ${info.width}x${info.height} ${data.length} bytes`,
+      bytes: data.length,
+    };
   }
   if (/\.svg$/i.test(path)) {
     let r: Awaited<ReturnType<typeof rasterizeSvg>>;
@@ -660,11 +685,56 @@ export async function readImage(ctx: ToolContext, args: { repo: string; path: st
     } catch (err) {
       throw new ToolError(`Error: "${path}" is not a renderable SVG (${err instanceof Error ? err.message : String(err)}).`);
     }
+    const usedBytes = Math.max(data.length, r.png.length);
+    if (usedBytes > maxBytes) {
+      throw new ToolError(
+        `Error: "${path}" at ${c.at} rendered to ${r.png.length} bytes, which would exceed the ${MEMORY_READ_MAX_BYTES}-byte in-memory ceiling for this call (${maxBytes} bytes remaining).`
+      );
+    }
     return {
       data: r.png.toString('base64'),
       mimeType: 'image/png',
       text: `${c.header} ${path} image/svg+xml ${r.width}x${r.height} ${data.length} bytes; rendered as image/png ${r.renderedWidth}x${r.renderedHeight} ${r.png.length} bytes`,
+      bytes: usedBytes,
     };
   }
   throw new ToolError(`Error: "${path}" is not a PNG, JPEG, WebP or SVG image.`);
+}
+
+/** W2-1 + batch: one or more PNG, JPEG, WebP or SVG files as images (SVG rendered to PNG) with natural size and bytes. */
+export async function readImage(
+  ctx: ToolContext,
+  args: { repo: string; path?: string; paths?: string[]; ref?: string }
+): Promise<ImageResult> {
+  if (args.path !== undefined && args.paths !== undefined) {
+    throw new ToolError('Error: pass either path or paths, not both.');
+  }
+  if (args.paths !== undefined) {
+    if (!args.paths.length) throw new ToolError('Error: paths must contain at least one image file path.');
+    const src = await ctx.registry.resolve(args.repo);
+    const c = await resolveCommit(src, args.ref);
+    let remainingBytes = MEMORY_READ_MAX_BYTES;
+    let failures = 0;
+    const content: ImageContentBlock[] = [];
+    for (const rawPath of args.paths) {
+      try {
+        const img = await readOneImage(ctx, src, c, rawPath, remainingBytes);
+        remainingBytes = Math.max(0, remainingBytes - img.bytes);
+        content.push({ type: 'text', text: img.text }, { type: 'image', data: img.data, mimeType: img.mimeType });
+      } catch (err) {
+        if (!(err instanceof ToolError || err instanceof GitError)) throw err;
+        failures++;
+        const label = rawPath.trim() || '(empty path)';
+        content.push({ type: 'text', text: `${label}: ${err instanceof GitError ? `Error: ${err.message}` : err.message}` });
+      }
+    }
+    return { content, isError: failures === args.paths.length };
+  }
+  const path = checkPath(args.path);
+  if (!path) throw new ToolError('Error: path is required (image file inside the repo).');
+  refuseSecret(ctx.cfg, path);
+  const src = await ctx.registry.resolve(args.repo);
+  const c = await resolveCommit(src, args.ref);
+  const img = await readOneImage(ctx, src, c, path, MEMORY_READ_MAX_BYTES);
+  return { content: [{ type: 'text', text: img.text }, { type: 'image', data: img.data, mimeType: img.mimeType }], isError: false };
 }

@@ -16,7 +16,7 @@
 
 [RepoPatch（書き込み用ペア）](https://github.com/kitepon/repopatch-mcp) · [ツール仕様](docs/tools.md) · [アーキテクチャ](docs/architecture.md) · [セキュリティ](SECURITY.md) · [コントリビュート](CONTRIBUTING.md) · [リリース](https://github.com/kitepon/repopeek-mcp/releases) · [MIT ライセンス](LICENSE)
 
-**bare `git` 経由で動く最小権限・読み取り専用の GitHub MCP サーバー（5ツール）。全出力をプレーンテキストで返し、既定ですべて拒否します。**
+**bare `git` 経由で動く最小権限・読み取り専用の GitHub MCP サーバー（10ツール）。全出力をプレーンテキスト（`read_image` のみ画像ブロック付き）で返し、既定ですべて拒否します。**
 
 [kitepon.dev](https://kitepon.dev/#systems)所属の[クオ](https://x.com/QLyun35332)が開発・運営しています。
 
@@ -58,15 +58,20 @@ flowchart LR
 
 ---
 
-## 提供ツール（読み取り専用・5個）
+## 提供ツール（読み取り専用・10個）
 
 | ツール | 役割 |
 |---|---|
 | `list_repos` | `ALLOWED_REPOS` で許可されたリポジトリとデフォルトブランチを一覧表示 |
 | `list_files` | ファイルとディレクトリを再帰一覧（秘密ファイルや vendor ディレクトリは除外） |
-| `read_file` | 行番号つきでファイルを取得（`start_line` / `end_line` で分割読み込み対応） |
-| `read_files` | 複数ファイルを文字数上限つきで一括取得 |
-| `grep` | `git grep` で検索（固定文字列・拡張正規表現・glob 絞り込み対応） |
+| `read_file` | 行番号つきでファイルを取得（`start_line` / `end_line` 対応、100 MiB メモリ上限） |
+| `read_files` | 複数ファイルを一括取得（任意の `max_total_chars`、100 MiB メモリ上限） |
+| `grep` | `git grep` で検索（固定文字列・拡張正規表現・glob・前後行コンテキスト対応） |
+| `resolve_ref` | ブランチ・タグ・ref を 40 桁コミット SHA とコミット日時へ解決 |
+| `compare_commits` | 2コミット間の変更ファイル一覧と unified diff を取得（秘密ファイル除外、100 MiB メモリ上限） |
+| `list_open_pulls` | GitHub のオープンな PR 一覧を取得 |
+| `get_commit_checks` | 指定した 40 桁 SHA の CI チェック実行・ステータス・総合判定を取得 |
+| `read_image` | 1枚（`path`）または複数枚（`paths[]`）の PNG/JPEG/WebP/SVG 画像を取得（SVG は PNG 化） |
 
 ### 呼び出し例（`grep`）
 
