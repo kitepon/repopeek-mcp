@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { loadConfig } from '../repo/config.js';
+import { DIAGRAM_FILE_EXT, loadConfig } from '../repo/config.js';
 import { RepoRegistry } from '../repo/repos.js';
 import { registerTools } from './register.js';
 
@@ -389,4 +389,96 @@ test('SEC-251: compare_commits excludes secret files under a directory that shar
   assert.match(rev.text, /\+plain config file/);
   assert.match(rev.text, /-app setting/);
   assert.ok(!rev.text.includes('.env') && !rev.text.includes('DIR_SECRET_TOKEN'), 'reverse diff must exclude sec251-cfg/.env');
+});
+
+test('diagram files: *secret* exempt only on non-dot terminal .c4/.machine.json files with hasPrivateKey guard (C6)', async () => {
+  const { call } = await connect(LOCAL);
+  const fakeKey = ['-----BEGIN RSA PRIVATE KEY-----', 'MIIEowIBAAKCAQEA1234567890abcdef', '-----END RSA PRIVATE KEY-----'].join('\n');
+  const diagFiles: Record<string, string> = {
+    'diag/secret-request.machine.json': '{"id":"secret-req","tag":"diag-clean-needle"}\n',
+    'diag/usage/secret-handle.machine.json': '{"id":"secret-handle","tag":"diag-clean-needle"}\n',
+    'diag/modules/secrets.c4': 'model { // diag-clean-needle\n}\n',
+    'diag/.c4': 'dotfile diag-dot-needle\n',
+    'diag/.machine.json': '{"tag":"diag-dot-needle"}\n',
+    'diag/.secret.c4': 'dotfile diag-dot-needle\n',
+    'diag/.secret.machine.json': '{"tag":"diag-dot-needle"}\n',
+    'diag/secrets/foo.machine.json': '{"tag":"diag-blocked-needle"}\n',
+    'diag/secret.c4/notes.txt': 'diag-blocked-needle\n',
+    'diag/.env.secret.machine.json': '{"tag":"diag-blocked-needle"}\n',
+    'diag/.env.c4': 'diag-blocked-needle\n',
+    'diag/id_rsa_secret.machine.json': '{"tag":"diag-blocked-needle"}\n',
+    'diag/id_ed25519.c4': 'diag-blocked-needle\n',
+    'diag/custom-secret.machine.json': '{"tag":"diag-custom-needle"}\n',
+    'diag/leaked-secret.machine.json': `{"tag":"diag-key-needle","k":${JSON.stringify(fakeKey)}}\n`,
+    'diag/leaked-secret.c4': `// diag-key-needle\n// ${fakeKey}\n`,
+  };
+  for (const [p, body] of Object.entries(diagFiles)) {
+    mkdirSync(dirname(join(work, p)), { recursive: true });
+    writeFileSync(join(work, p), body);
+  }
+  git(work, 'add', 'diag');
+  git(work, 'commit', '-qm', 'add diagram test matrix');
+
+  // list_files shows clean terminal non-dot diagram files and hides dot-prefixed, dirs, and ALWAYS_SECRET_PATTERNS
+  const ls = await call('list_files', { repo: 'fix/repo', path: 'diag' });
+  assert.equal(ls.isError, undefined);
+  for (const allowed of ['diag/secret-request.machine.json', 'diag/usage/secret-handle.machine.json', 'diag/modules/secrets.c4']) {
+    assert.ok(ls.text.includes(allowed), `list_files must show ${allowed}`);
+  }
+  for (const blocked of ['.secret.c4', '.secret.machine.json', 'diag/secrets/', 'diag/secret.c4/', '.env.secret.machine.json', '.env.c4', 'id_rsa_secret.machine.json', 'id_ed25519.c4']) {
+    assert.ok(!ls.text.includes(blocked), `list_files must hide ${blocked}`);
+  }
+  assert.equal(DIAGRAM_FILE_EXT.test('.c4'), false);
+  assert.equal(DIAGRAM_FILE_EXT.test('.machine.json'), false);
+
+  // Directory named secret.c4 stays blocked on list_files and grep (resolved tree)
+  assert.equal((await call('list_files', { repo: 'fix/repo', path: 'diag/secret.c4' })).isError, true);
+  assert.equal((await call('grep', { repo: 'fix/repo', query: 'needle', path: 'diag/secret.c4' })).isError, true);
+
+  // read_file allows clean *secret* diagrams and blocks dot-prefixed, non-terminal, ALWAYS_SECRET, and key-bearing diagrams
+  for (const allowed of ['diag/secret-request.machine.json', 'diag/usage/secret-handle.machine.json', 'diag/modules/secrets.c4']) {
+    assert.equal((await call('read_file', { repo: 'fix/repo', path: allowed })).isError, undefined, allowed);
+  }
+  for (const blocked of ['diag/.secret.c4', 'diag/.secret.machine.json', 'diag/secrets/foo.machine.json', 'diag/secret.c4/notes.txt', 'diag/.env.secret.machine.json', 'diag/.env.c4', 'diag/id_rsa_secret.machine.json', 'diag/id_ed25519.c4', 'config/my-secret.json']) {
+    const r = await call('read_file', { repo: 'fix/repo', path: blocked });
+    assert.equal(r.isError, true, blocked);
+    assert.match(r.text, /secret-file pattern/);
+  }
+  for (const keyed of ['diag/leaked-secret.machine.json', 'diag/leaked-secret.c4']) {
+    const r = await call('read_file', { repo: 'fix/repo', path: keyed });
+    assert.equal(r.isError, true, keyed);
+    assert.match(r.text, /private-key material/);
+  }
+
+  // grep suppresses private-key diagrams BEFORE building header hits= in BOTH context=0 and context=1 modes
+  const g0 = await call('grep', { repo: 'fix/repo', query: 'diag-key-needle', path: 'diag' });
+  assert.match(g0.text, /hits=0\nNo matches\./);
+  assert.ok(!g0.text.includes('leaked-secret'));
+  const g1 = await call('grep', { repo: 'fix/repo', query: 'diag-key-needle', path: 'diag', context: 1 });
+  assert.match(g1.text, /hits=0\nNo matches\./);
+  assert.ok(!g1.text.includes('leaked-secret'));
+  const gClean = await call('grep', { repo: 'fix/repo', query: 'diag-clean-needle', path: 'diag' });
+  assert.match(gClean.text, /hits=3\n/);
+
+  // compare_commits handles one-sided added blobs cleanly: includes clean diagrams, excludes leaked/blocked ones
+  const addCmp = await call('compare_commits', { repo: 'fix/repo', base: 'HEAD~1', head: 'HEAD', path: 'diag' });
+  assert.equal(addCmp.isError, undefined);
+  assert.ok(addCmp.text.includes('diag/secret-request.machine.json'));
+  assert.ok(addCmp.text.includes('diag/modules/secrets.c4'));
+  assert.ok(!addCmp.text.includes('leaked-secret') && !addCmp.text.includes('PRIVATE KEY'));
+  assert.ok(!addCmp.text.includes('.secret.c4') && !addCmp.text.includes('.env.secret'));
+
+  // One-sided deletion commit also succeeds without error and still hides leaked-secret
+  git(work, 'rm', '-q', 'diag/secret-request.machine.json', 'diag/leaked-secret.machine.json');
+  git(work, 'commit', '-qm', 'delete clean and leaked diagram files');
+  const delCmp = await call('compare_commits', { repo: 'fix/repo', base: 'HEAD~1', head: 'HEAD', path: 'diag' });
+  assert.equal(delCmp.isError, undefined);
+  assert.ok(delCmp.text.includes('diag/secret-request.machine.json'));
+  assert.ok(!delCmp.text.includes('leaked-secret') && !delCmp.text.includes('PRIVATE KEY'));
+
+  // Operator-supplied REPOPEEK_SECRET_PATTERNS overrides diagram exemption
+  const { call: callCustom } = await connect({ ...LOCAL, REPOPEEK_SECRET_PATTERNS: '*custom*' });
+  const customBlocked = await callCustom('read_file', { repo: 'fix/repo', path: 'diag/custom-secret.machine.json' });
+  assert.equal(customBlocked.isError, true);
+  assert.match(customBlocked.text, /secret-file pattern/);
 });
