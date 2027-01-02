@@ -3,7 +3,7 @@
  * ToolError with the user-facing text.
  */
 
-import { globToRegExp, isSecretPath, type Config } from '../repo/config.js';
+import { DIAGRAM_FILE_EXT, globToRegExp, hasPrivateKey, isSecretPath, type Config } from '../repo/config.js';
 import { checkPath, checkRef, GitError, runGit, spawnGit, ToolError } from '../repo/git.js';
 import type { RepoRegistry, RepoSource, SyncFailure } from '../repo/repos.js';
 import { MEMORY_READ_MAX_BYTES } from '../utils/limits.js';
@@ -55,10 +55,32 @@ function staleNote(s: SyncFailure | undefined, mirrored: string | undefined): st
 const tooLarge = (path: string, c: Commit) =>
   new ToolError(`Error: "${path}" at ${c.at} is too large to mirror through the auth module, so it cannot be read here.`);
 
-function refuseSecret(cfg: Config, path: string): void {
-  if (path && isSecretPath(cfg.secretPatterns, path)) {
+function refuseSecret(cfg: Config, path: string, opts?: { isDir?: boolean }): void {
+  if (path && isSecretPath(cfg.secretPatterns, path, opts)) {
     throw new ToolError(`Error: "${path}" matches a secret-file pattern and is blocked.`);
   }
+}
+
+/** Checks a diagram blob for PEM private-key blocks; returns false on non-diagram or absent (one-sided) paths. */
+async function diagramBlobHasPrivateKey(
+  src: RepoSource,
+  c: Commit,
+  file: string,
+  textCache?: Map<string, string>
+): Promise<boolean> {
+  if (!DIAGRAM_FILE_EXT.test(file)) return false;
+  const kind = await objectType(src, c, file);
+  if (kind !== 'blob') return false;
+  const sizeOut = await runGit([...src.git, 'cat-file', '-s', `${c.sha}:${file}`]).catch(() => undefined);
+  if (!sizeOut) return false;
+  const size = Number(sizeOut.toString('utf8').trim());
+  if (Number.isFinite(size) && size > MEMORY_READ_MAX_BYTES) return true;
+  const data = await runGit([...src.git, 'cat-file', 'blob', `${c.sha}:${file}`]).catch(() => undefined);
+  if (!data) return false;
+  const text = data.toString('utf8');
+  if (hasPrivateKey(text)) return true;
+  textCache?.set(file, text);
+  return false;
 }
 
 /** 'blob' | 'tree' | 'commit', 'missing' (in the tree, object not mirrored), or undefined when the path does not exist. */
@@ -95,7 +117,7 @@ export async function listFiles(
   args: { repo: string; path?: string; ref?: string; max_depth?: number; glob?: string }
 ): Promise<string> {
   const path = checkPath(args.path);
-  refuseSecret(ctx.cfg, path);
+  refuseSecret(ctx.cfg, path, { isDir: true });
   let glob = '';
   let globRe: RegExp | undefined;
   if (args.glob !== undefined && args.glob.trim() !== '') {
@@ -119,7 +141,7 @@ export async function listFiles(
     const [, kind, , size] = rec.slice(0, tab).split(/\s+/);
     const rel = rec.slice(tab + 1);
     const segs = rel.split('/');
-    if (segs.some((s) => EXCLUDED_DIRS.has(s)) || isSecretPath(ctx.cfg.secretPatterns, rel)) continue;
+    if (segs.some((s) => EXCLUDED_DIRS.has(s)) || isSecretPath(ctx.cfg.secretPatterns, rel, { isDir: kind === 'tree' })) continue;
     if (args.max_depth && segs.length > args.max_depth) continue;
     const full = path ? `${path}/${rel}` : rel;
     if (globRe) {
@@ -188,6 +210,9 @@ async function renderFile(
     return { text, bytes: Buffer.byteLength(text, 'utf8') };
   }
   const text = data.toString('utf8');
+  if (DIAGRAM_FILE_EXT.test(path) && hasPrivateKey(text)) {
+    throw new ToolError(`Error: "${path}" contains private-key material and is blocked.`);
+  }
   const lines = text === '' ? [] : text.split('\n');
   if (text.endsWith('\n')) lines.pop();
   const total = lines.length;
@@ -285,7 +310,7 @@ export async function grep(
   args: { repo: string; query: string; path?: string; glob?: string; ref?: string; max_results?: number; regex?: boolean; context?: number }
 ): Promise<string> {
   const path = checkPath(args.path);
-  refuseSecret(ctx.cfg, path);
+  refuseSecret(ctx.cfg, path, { isDir: true });
   const ctxLines = args.context ?? 0;
   if (!Number.isInteger(ctxLines) || ctxLines < 0 || ctxLines > GREP_CONTEXT_MAX) {
     throw new ToolError(`Error: context must be an integer between 0 and ${GREP_CONTEXT_MAX}.`);
@@ -302,6 +327,7 @@ export async function grep(
   const type = await objectType(src, c, path);
   if (type === 'missing') throw tooLarge(path, c);
   if (!type || (type !== 'tree' && type !== 'blob')) throw notFound(path, c);
+  if (type === 'tree') refuseSecret(ctx.cfg, path, { isDir: true });
   // A directory is searched as the tree <sha>:<dir>; a single file as its parent tree limited to its name.
   const slash = path.lastIndexOf('/');
   const dir = type === 'tree' ? path : path.slice(0, Math.max(slash, 0));
@@ -310,7 +336,7 @@ export async function grep(
 
   const caps = ctx.cfg.caps;
   const max = clamp(args.max_results, caps.grepMaxResults, caps.grepMaxResultsLimit);
-  const hits: string[] = [];
+  const plainHits: Array<{ file: string; rendered: string }> = [];
   const hitRefs: Array<{ file: string; lineNum: number }> = [];
   let more = false;
   const child = spawnGit([
@@ -327,7 +353,8 @@ export async function grep(
     if (rel.startsWith(':') || rel.startsWith('/')) rel = rel.slice(1);
     const file = dir ? `${dir}/${rel}` : rel;
     if (isSecretPath(ctx.cfg.secretPatterns, file)) return;
-    if (hits.length >= max) {
+    const matchedCount = ctxLines === 0 ? plainHits.length : hitRefs.length;
+    if (matchedCount >= max) {
       more = true;
       stopped = true;
       child.kill();
@@ -338,13 +365,12 @@ export async function grep(
       const lineNum = Number.parseInt(lineNumStr, 10);
       if (Number.isInteger(lineNum) && lineNum >= 1) {
         hitRefs.push({ file, lineNum });
-        hits.push('');
       }
       return;
     }
     let line = rec.slice(b + 1).trim();
     if (line.length > caps.grepLineMaxChars) line = `${line.slice(0, caps.grepLineMaxChars)}...`;
-    hits.push(`${file}:${lineNumStr}: ${line}`);
+    plainHits.push({ file, rendered: `${file}:${lineNumStr}: ${line}` });
   };
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk: string) => {
@@ -372,11 +398,24 @@ export async function grep(
     .map((rel) => (dir ? `${dir}/${rel}` : rel))
     .filter((file) => !isSecretPath(ctx.cfg.secretPatterns, file));
 
-  const where = [path && `path=${path}`, glob && `glob=${glob}`].filter(Boolean).join(' ');
-  const header = `${c.header} grep "${args.query}" (${args.regex ? 'regex' : 'fixed'})${where ? ` ${where}` : ''} hits=${hits.length}`;
+  // Suppress diagram files containing private-key material BEFORE computing header hits=.
+  const candidateFiles = new Set<string>((ctxLines === 0 ? plainHits : hitRefs).map((h) => h.file));
+  const diagramTextCache = new Map<string, string>();
+  const blockedFiles = new Set<string>();
+  for (const file of candidateFiles) {
+    if (await diagramBlobHasPrivateKey(src, c, file, diagramTextCache)) {
+      blockedFiles.add(file);
+    }
+  }
+  const filteredPlain = blockedFiles.size ? plainHits.filter((h) => !blockedFiles.has(h.file)) : plainHits;
+  const filteredRefs = blockedFiles.size ? hitRefs.filter((h) => !blockedFiles.has(h.file)) : hitRefs;
+  const hitCount = ctxLines === 0 ? filteredPlain.length : filteredRefs.length;
 
-  if (ctxLines === 0 || hits.length === 0) {
-    const lines = [header, ...(hits.length ? hits : ['No matches.'])];
+  const where = [path && `path=${path}`, glob && `glob=${glob}`].filter(Boolean).join(' ');
+  const header = `${c.header} grep "${args.query}" (${args.regex ? 'regex' : 'fixed'})${where ? ` ${where}` : ''} hits=${hitCount}`;
+
+  if (ctxLines === 0 || hitCount === 0) {
+    const lines = [header, ...(hitCount ? filteredPlain.map((h) => h.rendered) : ['No matches.'])];
     if (more) {
       lines.push(`[stopped at max_results=${max}; narrow with path or glob, or raise max_results (hard max ${caps.grepMaxResultsLimit})]`);
     }
@@ -386,7 +425,7 @@ export async function grep(
 
   // Context mode (A5): read one blob per matched file, merge overlapping/adjacent windows, preserve indentation.
   const byFile = new Map<string, number[]>();
-  for (const h of hitRefs) {
+  for (const h of filteredRefs) {
     const arr = byFile.get(h.file);
     if (arr) arr.push(h.lineNum);
     else byFile.set(h.file, [h.lineNum]);
@@ -407,9 +446,12 @@ export async function grep(
 
   for (const [file, matchLines] of byFile) {
     if (contextTruncated) break;
-    const data = await runGit([...src.git, 'cat-file', 'blob', `${c.sha}:${file}`]).catch(() => undefined);
-    if (!data) continue;
-    const rawText = data.toString('utf8');
+    let rawText = diagramTextCache.get(file);
+    if (rawText === undefined) {
+      const data = await runGit([...src.git, 'cat-file', 'blob', `${c.sha}:${file}`]).catch(() => undefined);
+      if (!data) continue;
+      rawText = data.toString('utf8');
+    }
     const fileLines = rawText === '' ? [] : rawText.split('\n');
     if (rawText.endsWith('\n')) fileLines.pop();
     const total = fileLines.length;
@@ -489,7 +531,7 @@ export async function compareCommits(
   args: { repo: string; base: string; head: string; path?: string; max_chars?: number }
 ): Promise<string> {
   const path = checkPath(args.path);
-  refuseSecret(ctx.cfg, path);
+  refuseSecret(ctx.cfg, path, { isDir: true });
   const src = await ctx.registry.resolve(args.repo);
   const baseCommit = await resolveCommit(src, args.base);
   const headCommit = await resolveCommit(src, args.head);
@@ -514,7 +556,11 @@ export async function compareCommits(
     const deleted = entry.slice(tab1 + 1, tab2);
     const file = entry.slice(tab2 + 1);
     if (!file) continue;
-    if (isSecretPath(ctx.cfg.secretPatterns, file)) {
+    if (
+      isSecretPath(ctx.cfg.secretPatterns, file) ||
+      (await diagramBlobHasPrivateKey(src, baseCommit, file)) ||
+      (await diagramBlobHasPrivateKey(src, headCommit, file))
+    ) {
       excluded.push(file);
       continue;
     }
